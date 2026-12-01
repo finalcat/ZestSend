@@ -1,5 +1,6 @@
 import { randomInt } from "node:crypto";
 import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
+import type {} from "../src/client/lib/canvas-script-api";
 
 type SplitProbe = {
   channels: Array<{ peer: RTCPeerConnection; channel: RTCDataChannel }>;
@@ -221,6 +222,84 @@ test("draws on the split canvas and strokes survive closing and reopening it", a
 
   await enterCanvasSplit(alice);
   await expect(alice.locator(".zest-canvas-surface > path")).toHaveCount(1);
+});
+
+test("draws and syncs scripted strokes through the canvas global API", async ({ pair: { alice, bob } }) => {
+  const hasApi = (page: Page) => page.evaluate(() => Boolean(window.zestSendCanvas));
+  const paths = (page: Page) => canvas(page).locator("> path");
+  const scriptedPath = (page: Page, color: string) => canvas(page).locator(`> path[stroke="${color}"]`);
+
+  expect(await hasApi(alice)).toBe(false);
+  await enterCanvasSplit(alice);
+  await enterCanvasSplit(bob);
+  await expect.poll(() => hasApi(alice)).toBe(true);
+  await expect.poll(() => hasApi(bob)).toBe(true);
+  const aliceApi = await alice.evaluateHandle(() => window.zestSendCanvas!);
+
+  const viewBox = await canvas(alice).evaluate((surface) => {
+    const { x, y, width, height } = (surface as SVGSVGElement).viewBox.baseVal;
+    return { x, y, width, height };
+  });
+  const viewport = await aliceApi.evaluate((api) => api.getViewport());
+  for (const key of ["x", "y", "width", "height"] as const) {
+    expect(viewport[key]).toBeCloseTo(viewBox[key], 1);
+  }
+  expect(viewBox.width).toBeGreaterThan(0);
+  expect(viewBox.height).toBeGreaterThan(0);
+
+  await expect(aliceApi.evaluate((api) => api.drawStrokes([
+    { points: [{ x: 1000, y: 1000 }] },
+    { points: [{ x: Infinity, y: 1000 }] },
+  ]))).rejects.toThrow();
+  await expect(paths(alice)).toHaveCount(0);
+
+  const strokeIds = await aliceApi.evaluate((api) => api.drawStrokes([
+    { color: "#FB7185", points: [{ x: 2500, y: 2000 }, { x: 4500, y: 2000 }, { x: 4500, y: 3500 }], size: 12 },
+    { color: "#A3E635", points: [{ x: 2000, y: 3500 }, { x: 3000, y: 4250 }], size: 8 },
+  ]));
+  expect(strokeIds).toHaveLength(2);
+  expect(new Set(strokeIds).size).toBe(2);
+  for (const page of [alice, bob]) {
+    await expect(paths(page)).toHaveCount(2);
+    const corner = scriptedPath(page, "#FB7185");
+    await expect(corner).toBeVisible();
+    expect(await corner.evaluate((path) => (path as SVGPathElement).getTotalLength())).toBeCloseTo(3500, 0);
+  }
+
+  const bobStrokeId = await bob.evaluate(() => window.zestSendCanvas!.drawStroke({
+    color: "#38BDF8",
+    points: [{ x: 5500, y: 2500 }, { x: 7000, y: 2500 }],
+  }));
+  expect(bobStrokeId).toBeTruthy();
+  await expect(scriptedPath(alice, "#38BDF8")).toHaveAttribute("d", "M 5500 2500 L 7000 2500");
+
+  await alice.getByRole("button", { name: "Undo my stroke", exact: true }).click();
+  await expect(scriptedPath(alice, "#A3E635")).toHaveCount(0);
+  await expect(scriptedPath(bob, "#A3E635")).toHaveCount(0);
+  await expect(paths(bob)).toHaveCount(2);
+
+  await dockButton(alice, "Canvas").click();
+  await expect(canvas(alice)).toHaveCount(0);
+  await expect.poll(() => hasApi(alice)).toBe(false);
+
+  await enterCanvasSplit(alice);
+  await expect.poll(() => hasApi(alice)).toBe(true);
+  await expect(aliceApi.evaluate((api) => api.drawStroke({
+    points: [{ x: 1000, y: 1000 }],
+  }))).rejects.toThrow();
+  await expect(paths(alice)).toHaveCount(2);
+  await aliceApi.dispose();
+
+  await alice.getByRole("button", { name: "Eraser", exact: true }).click();
+  const midpoint = await canvas(alice).evaluate((surface) => {
+    const svg = surface as SVGSVGElement;
+    const point = new DOMPoint(3500, 2000).matrixTransform(svg.getScreenCTM()!);
+    return { x: point.x, y: point.y };
+  });
+  await alice.mouse.click(midpoint.x, midpoint.y);
+  await expect(scriptedPath(alice, "#FB7185")).toHaveCount(0);
+  await expect(scriptedPath(bob, "#FB7185")).toHaveCount(0);
+  await expect(paths(bob)).toHaveCount(1);
 });
 
 test("falls back to a single pane below lg and restores the split when wide again", async ({ page: alice }) => {

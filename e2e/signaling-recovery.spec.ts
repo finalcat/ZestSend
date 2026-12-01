@@ -1,19 +1,29 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, test, type Browser, type ElementHandle, type Locator, type Page } from "@playwright/test";
 
 const protocolDiagnostics = new WeakMap<Page, Array<Record<string, unknown>>>();
 
 async function installPeerProbe(page: Page, delayAnswers = false) {
   await page.addInitScript(({ delayAnswers }) => {
     const nativeConstructor = window.RTCPeerConnection;
-    const probe = { releaseAnswer: () => {}, peers: [] as RTCPeerConnection[], channels: [] as Array<{ peer: RTCPeerConnection; channel: RTCDataChannel }> };
+    let answerGate: Promise<void> | undefined;
+    let releaseAnswer: () => void = () => undefined;
+    const probe = {
+      holdAnswers() {
+        answerGate = new Promise<void>((resolve) => { releaseAnswer = resolve; });
+      },
+      releaseAnswer() {
+        releaseAnswer();
+        answerGate = undefined;
+      },
+      peers: [] as RTCPeerConnection[],
+      channels: [] as Array<{ peer: RTCPeerConnection; channel: RTCDataChannel }>,
+    };
+    if (delayAnswers) probe.holdAnswers();
     const log: Array<Record<string, unknown>> = [];
     Object.defineProperty(window, "__pclog", { value: log });
     let nextChannelId = 0;
-    let releaseAnswer: () => void = () => undefined;
-    const answerGate = new Promise<void>((resolve) => { releaseAnswer = resolve; });
-    probe.releaseAnswer = releaseAnswer;
     Object.defineProperty(window, "__zestsendPeerProbe", { configurable: false, value: probe });
     const signalingSockets: WebSocket[] = [];
     Object.defineProperty(window, "__zestsendSignalingSockets", { configurable: false, value: signalingSockets });
@@ -28,7 +38,7 @@ async function installPeerProbe(page: Page, delayAnswers = false) {
             let negotiations = 0;
             socket.addEventListener("message", ({ data }) => {
               try {
-                if (JSON.parse(String(data)).type === "negotiate" && ++negotiations > 1) releaseAnswer();
+                if (delayAnswers && JSON.parse(String(data)).type === "negotiate" && ++negotiations > 1) probe.releaseAnswer();
               } catch { /* Heartbeats are not JSON. */ }
             });
           }
@@ -57,7 +67,7 @@ async function installPeerProbe(page: Page, delayAnswers = false) {
               const descriptionType = (args[0] as RTCSessionDescriptionInit | undefined)?.type;
               record(`${method}:start`, { descriptionType });
               try {
-                if (delayAnswers && method === "createAnswer") await answerGate;
+                if (method === "createAnswer" && answerGate) await answerGate;
                 const result = await original.apply(peer, args);
                 record(`${method}:done`, { descriptionType });
                 return result;
@@ -148,6 +158,40 @@ async function forceIceFailure(page: Page, failAt = 0) {
   }, failAt);
 }
 
+async function setTransientIceDisconnect(page: Page, disconnected: boolean) {
+  await page.evaluate((disconnected) => {
+    const { peers } = (window as unknown as { __zestsendPeerProbe: { peers: RTCPeerConnection[] } }).__zestsendPeerProbe;
+    const peer = peers.find((candidate) => candidate.sctp !== null && candidate.signalingState !== "closed"
+      && candidate.connectionState === (disconnected ? "connected" : "disconnected"));
+    if (!peer) throw new Error("No matching peer connection was found to exercise a transient ICE interruption.");
+    if (disconnected) Object.defineProperty(peer, "connectionState", { configurable: true, value: "disconnected" });
+    else Reflect.deleteProperty(peer, "connectionState");
+    peer.dispatchEvent(new Event("connectionstatechange"));
+  }, disconnected);
+}
+
+async function closeControlChannel(page: Page) {
+  await page.evaluate(() => {
+    const { channels } = (window as unknown as { __zestsendPeerProbe: {
+      channels: Array<{ peer: RTCPeerConnection; channel: RTCDataChannel }>;
+    } }).__zestsendPeerProbe;
+    const control = channels.find(({ peer, channel }) => peer.connectionState === "connected"
+      && peer.signalingState !== "closed" && channel.label === "control" && channel.readyState === "open");
+    if (!control) throw new Error("No open control data channel was found to exercise channel recovery.");
+    control.channel.close();
+  });
+}
+
+async function holdPeerAnswers(pages: Page[], hold: boolean) {
+  await Promise.all(pages.map((page) => page.evaluate((hold) => {
+    const probe = (window as unknown as { __zestsendPeerProbe: {
+      holdAnswers: () => void; releaseAnswer: () => void;
+    } }).__zestsendPeerProbe;
+    if (hold) probe.holdAnswers();
+    else probe.releaseAnswer();
+  }, hold)));
+}
+
 async function openChat(page: Page) {
   const composer = page.getByRole("textbox", { name: "Write a message" });
   if (await composer.isVisible().catch(() => false)) return composer;
@@ -156,6 +200,47 @@ async function openChat(page: Page) {
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   await expect(composer).toBeVisible();
   return composer;
+}
+
+async function prepareChatDraft(page: Page, draft: string) {
+  await page.bringToFront();
+  const composer = await openChat(page);
+  await composer.fill(draft);
+  await expect(composer).toBeFocused();
+  return composer.elementHandle();
+}
+
+async function expectChatDraft(page: Page, editor: ElementHandle<HTMLElement | SVGElement>, draft: string) {
+  await expect(page.getByRole("textbox", { name: "Write a message" })).toHaveText(draft);
+  expect(await editor.evaluate((node) => node.isConnected && document.activeElement === node)).toBe(true);
+}
+
+async function rememberChatScroll(message: Locator) {
+  const viewport = await message.evaluateHandle((element) => {
+    const viewport = element.closest<HTMLElement>("[data-overlayscrollbars-viewport]")
+      ?? element.closest<HTMLElement>("[data-workspace-scroll]");
+    if (!viewport) throw new Error("No scroll viewport was found for the chat history.");
+    return viewport;
+  });
+  await viewport.evaluate((element) => { element.scrollTop = -80; });
+  const readScroll = () => viewport.evaluate((element) => ({
+    connected: element.isConnected, scrollTop: element.scrollTop, clientHeight: element.clientHeight,
+  }));
+  const before = await readScroll();
+  expect(before.scrollTop).toBeLessThan(0);
+  return async () => expect(await readScroll()).toEqual(before);
+}
+
+function connectionNotice(page: Page) {
+  return page.locator("[data-room-connection-notice]");
+}
+
+async function expectConnectionNotice(page: Page, text: string) {
+  await expect(connectionNotice(page)).toHaveCount(1);
+  await expect(connectionNotice(page)).toHaveText(text);
+  await expect(connectionNotice(page)).toHaveAttribute("role", "status");
+  await expect(connectionNotice(page)).toHaveCSS("white-space", "nowrap");
+  await expect(page.locator('[role="dialog"][aria-labelledby="connection-title"]')).toHaveCount(0);
 }
 
 function legacyFile(page: Page, name: string) {
@@ -214,7 +299,7 @@ async function sendChat(page: Page, text: string) {
   await composer.press("Enter");
   // .first(): the same text may be sent more than once by resend-tolerant
   // helpers (e.g. the createPair barrier), which would trip strict mode.
-  await expect(page.getByText(text, { exact: true }).first()).toBeVisible();
+  await expect(page.locator("[data-chat-entry-id]").getByText(text, { exact: true }).first()).toBeVisible();
 }
 
 type SignalingFault = {
@@ -453,23 +538,33 @@ test.describe("signaling-only interruptions", () => {
       let pair: Awaited<ReturnType<typeof createPair>> | undefined;
       try {
         pair = await createPair(browser, roomId);
+        const history = `before-signaling-interruption-${durationMs}`;
+        const draft = `from-alice-${durationMs}`;
+        await sendChat(pair.bob, history);
+        await expect(pair.alice.getByText(history, { exact: true })).toBeVisible();
+        const editor = await prepareChatDraft(pair.alice, draft);
         const alicePeerCount = await peerCount(pair.alice);
         const bobPeerCount = await peerCount(pair.bob);
         await pair.aliceSession.disconnectSignaling(pair.alice);
         await expect.poll(() => pair!.bobFrames.some((frame) => frame.startsWith("received:peer-disconnected:"))).toBe(true);
+        await expectConnectionNotice(pair.alice, "Signaling is reconnecting. Chat is still available.");
+        await expect(pair.alice.getByText(history, { exact: true })).toBeVisible();
+        await expectChatDraft(pair.alice, editor, draft);
         await sendChat(pair.bob, `from-bob-${durationMs}`);
         await expect(pair.alice.getByText(`from-bob-${durationMs}`, { exact: true })).toBeVisible();
-        await sendChat(pair.alice, `from-alice-${durationMs}`);
-        await expect(pair.bob.getByText(`from-alice-${durationMs}`, { exact: true })).toBeVisible();
+        await sendChat(pair.alice, draft);
+        await expect(pair.bob.getByText(draft, { exact: true })).toBeVisible();
         await pair.alice.waitForTimeout(durationMs);
         await expect.poll(() => peerCount(pair!.alice)).toBe(alicePeerCount);
         await expect.poll(() => peerCount(pair!.bob)).toBe(bobPeerCount);
         await expect(pair.alice.getByRole("textbox", { name: "Write a message" })).toBeEnabled();
 
         await pair.aliceSession.reconnectSignaling();
-        await expect(pair.alice.getByRole("status")).toHaveCount(0, { timeout: 20_000 });
+        await expect(connectionNotice(pair.alice)).toHaveCount(0, { timeout: 20_000 });
         await sendChat(pair.alice, `after-recovery-${durationMs}`);
         await expect(pair.bob.getByText(`after-recovery-${durationMs}`, { exact: true })).toBeVisible();
+        await sendChat(pair.bob, `reply-after-recovery-${durationMs}`);
+        await expect(pair.alice.getByText(`reply-after-recovery-${durationMs}`, { exact: true })).toBeVisible();
         await expect.poll(() => peerCount(pair!.alice)).toBe(alicePeerCount);
       } catch (error) {
         if (pair) {
@@ -529,12 +624,13 @@ test.describe("signaling-only interruptions", () => {
       await expect(composer).toBeVisible({ timeout: 20_000 });
       await expect(composer).toBeEnabled({ timeout: 20_000 });
       await composer.fill("queued-while-alone");
+      await expect(alice.getByRole("button", { name: "Send message" })).toBeEnabled();
       await composer.press("Enter");
-      await expect(alice.getByText("queued-while-alone", { exact: true })).toBeVisible();
+      await expect(alice.locator("[data-chat-entry-id]").getByText("queued-while-alone", { exact: true })).toBeVisible();
 
       await createRoomPeer(bob, roomId, false);
       // The queued message syncs as soon as the peer transport opens.
-      await expect(bob.getByText("queued-while-alone", { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(bob.locator("[data-chat-message-id]").getByText("queued-while-alone", { exact: true })).toBeVisible({ timeout: 30_000 });
 
       // Live chat continues bidirectionally.
       await sendChat(bob, "hello-after-join");
@@ -579,45 +675,81 @@ test.describe("signaling-only interruptions", () => {
     }
   });
 
-  test("restarts the peer after ICE failure and reconnects chat", async ({ browser }) => {
-    const roomId = String(Math.floor(1000 + Math.random() * 9000));
-    const pair = await createPair(browser, roomId, { interceptSignaling: false });
-    try {
-      await sendChat(pair.alice, "chat-before-ice-failure");
-      await expect(pair.bob.getByText("chat-before-ice-failure", { exact: true })).toBeVisible();
-      const peersBeforeFailure = await peerCount(pair.alice);
-      const aliceFrameCursor = pair.aliceFrames.length;
-      const bobFrameCursor = pair.bobFrames.length;
-      await forceIceFailure(pair.alice);
+  for (const [fault, interrupt, restore] of [
+    ["a transient ICE interruption", (page: Page) => setTransientIceDisconnect(page, true), (page: Page) => setTransientIceDisconnect(page, false)],
+    ["an ICE failure", forceIceFailure],
+    ["a control channel closure", closeControlChannel],
+  ] as const) {
+    test(`preserves chat during ${fault} and resumes bidirectional messaging`, async ({ browser }) => {
+      const roomId = String(Math.floor(1000 + Math.random() * 9000));
+      const pair = await createPair(browser, roomId, { interceptSignaling: false });
       try {
-        await expect.poll(() => peerCount(pair.alice), { timeout: 30_000 }).toBeGreaterThan(peersBeforeFailure);
+        if (restore) await pair.alice.setViewportSize({ width: 390, height: 780 });
+        const history = restore
+          ? "Chat message with enough text for a scrollable history viewport. ".repeat(45).trim()
+          : "chat-before-peer-interruption";
+        const historyMessage = pair.alice.getByText(history, { exact: true });
+        const draft = "draft-during-peer-interruption";
+        const pages = [pair.alice, pair.bob];
+        const queueWhileDisconnected = interrupt === closeControlChannel;
+        await sendChat(pair.bob, history);
+        await expect(historyMessage).toBeVisible();
+        const editor = await prepareChatDraft(pair.alice, draft);
+        const expectScrollPreserved = restore ? await rememberChatScroll(historyMessage) : undefined;
+        const peersBeforeFailure = await peerCount(pair.alice);
+        const aliceFrameCursor = pair.aliceFrames.length;
+        const bobFrameCursor = pair.bobFrames.length;
+
+        if (!restore) await holdPeerAnswers(pages, true);
+        await interrupt(pair.alice);
+        await expect(connectionNotice(pair.alice)).toBeVisible();
+        // Check after the old 180 ms delay while the transport is still down.
+        await pair.alice.waitForTimeout(350);
+        await expectConnectionNotice(pair.alice, "Connection lost. Reconnecting…");
+        await expect(historyMessage).toBeVisible();
+        await expectChatDraft(pair.alice, editor, draft);
+        await expectScrollPreserved?.();
+        if (queueWhileDisconnected) {
+          await sendChat(pair.alice, draft);
+          await expect(pair.bob.getByText(draft, { exact: true })).toHaveCount(0);
+        }
+
+        if (restore) {
+          await restore(pair.alice);
+          expect(await peerCount(pair.alice)).toBe(peersBeforeFailure);
+        } else {
+          await holdPeerAnswers(pages, false);
+          await expect.poll(() => peerCount(pair.alice), { timeout: 30_000 }).toBeGreaterThan(peersBeforeFailure);
+          await expect.poll(
+            () => (pair.aliceFrames.slice(aliceFrameCursor).includes("sent:hello:restart-peer")
+              || pair.bobFrames.slice(bobFrameCursor).includes("sent:hello:restart-peer"))
+              && [...pair.aliceFrames.slice(aliceFrameCursor), ...pair.bobFrames.slice(bobFrameCursor)]
+                .some((frame) => frame.startsWith("sent:signal:offer:")),
+            { timeout: 30_000 },
+          ).toBe(true);
+        }
+
+        await Promise.all(pages.map(expectFourChannels));
+        await expect(connectionNotice(pair.alice)).toHaveCount(0);
+        await expectScrollPreserved?.();
+        if (!queueWhileDisconnected) {
+          await expectChatDraft(pair.alice, editor, draft);
+          await sendChat(pair.alice, draft);
+        }
+        await expect(pair.bob.getByText(draft, { exact: true })).toBeVisible();
+        await sendChat(pair.bob, "reply-after-peer-recovery");
+        await expect(pair.alice.getByText("reply-after-peer-recovery", { exact: true })).toBeVisible();
       } catch (error) {
         await saveTransportDiagnostics([
           { name: "alice", page: pair.alice }, { name: "bob", page: pair.bob },
         ], { aliceFrames: pair.aliceFrames, bobFrames: pair.bobFrames });
         throw error;
+      } finally {
+        await pair.aliceContext.close();
+        await pair.bobContext.close();
       }
-      await expect.poll(
-        () => (pair.aliceFrames.slice(aliceFrameCursor).includes("sent:hello:restart-peer")
-          || pair.bobFrames.slice(bobFrameCursor).includes("sent:hello:restart-peer"))
-          && [...pair.aliceFrames.slice(aliceFrameCursor), ...pair.bobFrames.slice(bobFrameCursor)]
-            .some((frame) => frame.startsWith("sent:signal:offer:")),
-        { timeout: 30_000 },
-      ).toBe(true);
-      await Promise.all([expectFourChannels(pair.alice), expectFourChannels(pair.bob)]);
-      await sendChat(pair.alice, "chat-after-ice-restart");
-      await expect(pair.bob.getByText("chat-after-ice-restart", { exact: true })).toBeVisible();
-      await sendChat(pair.bob, "reply-after-ice-restart");
-      await expect(pair.alice.getByText("reply-after-ice-restart", { exact: true })).toBeVisible();
-    } catch (error) {
-      await saveTransportDiagnostics([{ name: "alice", page: pair.alice }, { name: "bob", page: pair.bob }],
-        { aliceFrames: pair.aliceFrames, bobFrames: pair.bobFrames });
-      throw error;
-    } finally {
-      await pair.aliceContext.close();
-      await pair.bobContext.close();
-    }
-  });
+    });
+  }
 
   test("converges after simultaneous peer failures without a restart storm", async ({ browser }) => {
     const roomId = String(Math.floor(1000 + Math.random() * 9000));
@@ -669,7 +801,7 @@ test.describe("signaling-only interruptions", () => {
 
       const alicePeerCount = await peerCount(pair.alice);
       await pair.aliceSession.disconnectSignaling(pair.alice);
-      await expect(pair.alice.getByRole("status")).toContainText("Signaling is reconnecting");
+      await expect(connectionNotice(pair.alice)).toContainText("Signaling is reconnecting");
       await expect.poll(async () => (await liveSenderKinds(pair.alice)).audio).toBe(true);
       await pair.alice.getByRole("button", { name: "Collaborate" }).click();
       await aliceEditor.fill("Shared edits continue while offline");
@@ -683,7 +815,7 @@ test.describe("signaling-only interruptions", () => {
 
       await pair.aliceSession.reconnectSignaling();
       await pair.alice.bringToFront();
-      await expect(pair.alice.getByRole("status")).toHaveCount(0, { timeout: 20_000 });
+      await expect(connectionNotice(pair.alice)).toHaveCount(0, { timeout: 20_000 });
       await expect.poll(() => peerCount(pair.alice)).toBe(alicePeerCount);
       await expect.poll(async () => (await liveSenderKinds(pair.alice)).audio).toBe(true);
       await sendChat(pair.alice, "chat-after-collaboration-recovery");
@@ -714,14 +846,14 @@ test.describe("signaling-only interruptions", () => {
       const alicePeerCount = await peerCount(pair.alice);
       const bobFrameCursor = pair.bobFrames.length;
       await pair.aliceSession.disconnectSignaling(pair.alice);
-      await expect(pair.alice.getByRole("status")).toContainText("Signaling is reconnecting");
+      await expect(connectionNotice(pair.alice)).toContainText("Signaling is reconnecting");
       await pair.alice.waitForTimeout(1_000);
       await pair.aliceSession.reconnectSignaling();
       const download = await downloadPromise;
       await expect(incoming.getByText("Transfer complete", { exact: true })).toBeVisible({ timeout: 60_000 });
       // Bob's unmodified socket observes the Worker confirming Alice's resumed seat.
       await expect.poll(() => pair.bobFrames.slice(bobFrameCursor).some((frame) => frame.startsWith("received:peer-reconnected:")), { timeout: 20_000 }).toBe(true);
-      await expect(pair.alice.getByRole("status")).toHaveCount(0, { timeout: 20_000 });
+      await expect(connectionNotice(pair.alice)).toHaveCount(0, { timeout: 20_000 });
       await expect.poll(() => peerCount(pair.alice)).toBe(alicePeerCount);
       expect(pair.bobFrames.slice(bobFrameCursor).some((frame) => frame.includes(":signal:offer:"))).toBe(false);
       expect(download.suggestedFilename()).toBe(name);
@@ -756,10 +888,10 @@ test.describe("signaling-only interruptions", () => {
       const alicePeerCount = await peerCount(pair.alice);
       await pair.aliceSession.disconnectSignaling(pair.alice);
       await pair.alice.getByRole("button", { name: "Chat", exact: true }).click();
-      await expect(pair.alice.getByRole("status")).toContainText("Signaling is reconnecting");
+      await expect(connectionNotice(pair.alice)).toContainText("Signaling is reconnecting");
       await expect(incoming.getByText("Transfer complete", { exact: true })).toBeVisible({ timeout: 60_000 });
       await pair.alice.waitForTimeout(36_000);
-      await expect(pair.alice.getByRole("status")).toContainText("Verifying the room seat", { timeout: 10_000 });
+      await expect(connectionNotice(pair.alice)).toContainText("Verifying the room seat", { timeout: 10_000 });
       await expect.poll(() => peerCount(pair.alice)).toBe(alicePeerCount);
       await sendChat(pair.alice, "existing-peer-survived-seat-expiry");
       await openChat(pair.bob);

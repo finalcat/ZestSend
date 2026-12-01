@@ -39,7 +39,6 @@ import {
   RiPlayLine,
   RiRefreshLine,
   RiReplyLine,
-  RiShareForwardLine,
   RiRouterLine,
   RiSignalCellular1Fill,
   RiSignalCellular2Fill,
@@ -331,8 +330,6 @@ function fileSizeBucket(size: number) {
 const roomCopy = {
   en: {
     connectingTitle: "Establishing an end-to-end connection",
-    connectionErrorTitle: "Reconnecting",
-    preparing: (roomId: string) => `Ask the other person to enter room number ${roomId}, or share the room link.`,
     room: "ROOM",
     resource: "Request server connection information",
     websocket: "WebSocket signaling",
@@ -347,11 +344,20 @@ const roomCopy = {
     peerAwayTitle: "The other participant is away",
     peerAwayDescription: "Messages you leave in Chat will sync when they return.",
     connectionStatus: "Connection status",
+    connectionNotices: {
+      p2pReconnecting: "Connection lost. Reconnecting…",
+      signalingReconnecting: "Signaling is reconnecting. Chat is still available.",
+      socketReconnecting: "Reconnecting signaling…",
+      peerReconnecting: "Waiting for the other participant to reconnect.",
+      peerAway: "The other participant left. Messages will sync when they return.",
+      seatExpired: "The room seat expired. Chat is still available.",
+      seatVerifying: "Verifying the room seat. Chat is still available.",
+      seatReplaced: "This room connection was replaced.",
+      roomReserved: "The room is reserved. Retrying…",
+      roomFull: "The room is full. Unable to rejoin.",
+    },
     encrypted: "P2P encrypted · Direct",
     encryptedRelay: "P2P encrypted · Relay",
-    leave: "Exit",
-    share: "Share",
-    copied: "Room link copied",
     roomFullDescription: "This room already has two participants. Try a different four-digit room number.",
     roomFullTitle: "Room is full",
     returnHome: "Return home",
@@ -360,8 +366,6 @@ const roomCopy = {
   },
   zh: {
     connectingTitle: "正在建立端对端连接",
-    connectionErrorTitle: "断线重连中",
-    preparing: (roomId: string) => `请让对方输入房间号：${roomId}，或者点击分享链接。`,
     room: "房间",
     resource: "请求服务器连接信息",
     websocket: "WebSocket 信令",
@@ -376,11 +380,20 @@ const roomCopy = {
     peerAwayTitle: "对方暂时离开",
     peerAwayDescription: "留言将在对方回来后自动同步。",
     connectionStatus: "连接状态",
+    connectionNotices: {
+      p2pReconnecting: "连接已断开，正在重连",
+      signalingReconnecting: "信令重连中，聊天仍可用",
+      socketReconnecting: "正在重新连接信令",
+      peerReconnecting: "正在等待对方重新连接",
+      peerAway: "对方已离开，留言将在对方回来后同步",
+      seatExpired: "房间席位已过期，聊天仍可用",
+      seatVerifying: "正在验证房间席位，聊天仍可用",
+      seatReplaced: "当前房间连接已被替换",
+      roomReserved: "房间暂时保留中，正在重试",
+      roomFull: "房间已满，无法重新加入",
+    },
     encrypted: "P2P 加密 · 直连",
     encryptedRelay: "P2P 加密 · 中继",
-    leave: "退出",
-    share: "分享",
-    copied: "房间链接已复制",
     roomFullDescription: "这个房间已有两位参与者，请换一个四位房间号后重试。",
     roomFullTitle: "房间已满",
     returnHome: "返回首页",
@@ -404,7 +417,6 @@ const workspaceCopy = {
     chatEmpty: "Send a message to begin your private conversation",
     chatLoadMore: (count: number) => (count === 1 ? "Load 1 earlier message" : `Load ${count} earlier messages`),
     chatSoloWaiting: "The other participant has not joined yet — messages will sync once they join.",
-    chatPeerAway: "The other participant left — messages will sync when they return.",
     exit: "Exit room",
     exitCancel: "Stay in room",
     exitConfirm: "Exit room",
@@ -428,7 +440,6 @@ const workspaceCopy = {
     chatEmpty: "发送一条消息，开始私密对话",
     chatLoadMore: (count: number) => `加载更早的 ${count} 条消息`,
     chatSoloWaiting: "对方还未加入 · 留言将在其加入后自动同步。",
-    chatPeerAway: "对方已离开 · 留言将在对方回来后自动同步。",
     exit: "退出房间",
     exitCancel: "留在房间",
     exitConfirm: "退出房间",
@@ -498,6 +509,31 @@ const detailTranslation: Record<string, string> = {
   "Waiting for the other participant to reconnect": "正在等待另一位参与者重新连接",
   "The signaling WebSocket could not be opened.": "无法打开信令 WebSocket",
 };
+
+type ConnectionNotice = keyof typeof roomCopy.en.connectionNotices;
+
+function getConnectionNotice(status: SessionStatus, hadPeer: boolean, previous: ConnectionNotice | null): ConnectionNotice | null {
+  const { p2pState, remoteSeatState, seatState, signalingState, state } = status;
+  if (seatState === "replaced") return "seatReplaced";
+  if (state === "closed") return null;
+
+  if (p2pState === "connected") {
+    if (seatState === "expired") return "seatExpired";
+    if (seatState === "verification-required") return "seatVerifying";
+    return signalingState !== "connected" || remoteSeatState === "grace" ? "signalingReconnecting" : null;
+  }
+
+  if (state === "reserved") return "roomReserved";
+  if (p2pState === "recovering" || (p2pState === "negotiating" && (hadPeer || previous === "p2pReconnecting"))) return "p2pReconnecting";
+  if (signalingState !== "connected") {
+    // A new socket starts in `connecting` while the interrupted session is still recovering.
+    if (previous === "roomReserved" || previous === "p2pReconnecting") return previous;
+    if (hadPeer) return "p2pReconnecting";
+    if (state === "reconnecting" || previous === "socketReconnecting") return "socketReconnecting";
+  }
+  if (remoteSeatState === "grace") return "peerReconnecting";
+  return p2pState === "waiting" && hadPeer ? "peerAway" : null;
+}
 
 function localizedDetail(locale: RoomLocale, detail: string): string {
   return locale === "zh" ? (detailTranslation[detail] ?? detail) : detail;
@@ -655,64 +691,23 @@ function StatusRow({ icon: Icon, label, locale, nonBlockingFailure = false, real
   );
 }
 
-function useShareRoom(roomId: string, locale: RoomLocale) {
-  const copy = roomCopy[locale];
-  const [shareStatus, setShareStatus] = useState<"idle" | "copied">("idle");
-
-  const shareRoom = async () => {
-    const url = new URL(`/room/${roomId}`, window.location.origin).toString();
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: `ZestSend ${copy.room} ${roomId}`, url });
-        return;
-      }
-      await navigator.clipboard.writeText(url);
-      setShareStatus("copied");
-      window.setTimeout(() => setShareStatus("idle"), 1_800);
-    } catch (shareError) {
-      if ((shareError as DOMException).name === "AbortError") return;
-      try {
-        await navigator.clipboard.writeText(url);
-        setShareStatus("copied");
-        window.setTimeout(() => setShareStatus("idle"), 1_800);
-      } catch {
-        // The sharing action cannot proceed when browser permissions are unavailable.
-      }
-    }
-  };
-
-  return { shareRoom, shareStatus };
-}
-
-// Connection details shared by the blocking dialog and the room header.
 function ConnectionCardDetails({
-  error,
   locale,
-  onRequestLeave,
   peerPresence,
   progress,
   roomId,
-  showActions = true,
 }: {
-  error: string | null;
   locale: RoomLocale;
-  onRequestLeave?: () => void;
-  peerPresence?: PeerPresence;
+  peerPresence: PeerPresence;
   progress: ConnectionProgress;
   roomId: string;
-  showActions?: boolean;
 }) {
   const copy = roomCopy[locale];
-  const { shareRoom, shareStatus } = useShareRoom(roomId, locale);
-  const title = error ? copy.connectionErrorTitle
-    : peerPresence === "active" ? copy.ready
+  const title = peerPresence === "active" ? copy.ready
     : peerPresence === "away" ? copy.peerAwayTitle
     : peerPresence === "solo" ? copy.soloTitle
     : copy.connectingTitle;
-  const description = shareStatus === "copied" ? copy.copied
-    : error ? localizedDetail(locale, error)
-    : showActions ? copy.preparing(roomId)
-    : peerPresence === "solo" ? (locale === "zh" ? `请让对方输入房间号：${roomId}` : `Ask the other participant to enter room ${roomId}.`)
+  const description = peerPresence === "solo" ? (locale === "zh" ? `请让对方输入房间号：${roomId}` : `Ask the other participant to enter room ${roomId}.`)
     : peerPresence === "away" ? copy.peerAwayDescription
     : null;
 
@@ -722,12 +717,11 @@ function ConnectionCardDetails({
         <div className="min-w-0">
           <p className="text-xs font-bold tracking-[0.12em] text-sky-100/50">{copy.room} {roomId}</p>
           <AutoTransition
-            aria-level={showActions ? 1 : 2}
+            aria-level={2}
             className="mt-2 text-2xl font-bold tracking-[0.04em] text-sky-50 sm:text-3xl"
             duration={0.22}
-            id={showActions ? "connection-title" : undefined}
             role="heading"
-            transitionKey={error ? "error" : peerPresence ?? "connecting"}
+            transitionKey={peerPresence}
             type="fade"
           >
             {title}
@@ -743,26 +737,6 @@ function ConnectionCardDetails({
             </AutoTransition>
           ) : null}
         </div>
-        {showActions ? <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto">
-          <button
-            aria-label={copy.share}
-            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.1] px-3 text-sm font-semibold tracking-[0.04em] text-sky-100/75 transition-colors hover:bg-white/[0.05] hover:text-sky-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-100/60 sm:h-10 sm:w-auto"
-            onClick={() => void shareRoom()}
-            type="button"
-          >
-            <RiShareForwardLine aria-hidden="true" className="size-5" />
-            <span>{copy.share}</span>
-          </button>
-          <button
-            aria-label={copy.leave}
-            className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-rose-300/25 bg-rose-500/10 px-3 text-sm font-semibold tracking-[0.04em] text-rose-200 transition-colors hover:bg-rose-500/20 hover:text-rose-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-200/60 sm:h-10 sm:w-auto"
-            onClick={onRequestLeave}
-            type="button"
-          >
-            <RiLogoutBoxRLine aria-hidden="true" className="size-5" />
-            <span>{copy.leave}</span>
-          </button>
-        </div> : null}
       </div>
       <div className="divide-y divide-white/10 px-6 sm:px-8">
         <StatusRow icon={RiGlobalLine} label={copy.resource} locale={locale} nonBlockingFailure status={progress.resource} />
@@ -773,37 +747,6 @@ function ConnectionCardDetails({
         <StatusRow icon={RiRadioButtonLine} label={copy.dataChannel} locale={locale} showPendingLoading status={progress.dataChannel} />
       </div>
     </>
-  );
-}
-
-function ConnectionDialog({
-  error,
-  locale,
-  onRequestLeave,
-  onExitComplete,
-  open,
-  progress,
-  roomId,
-}: {
-  error: string | null;
-  locale: RoomLocale;
-  onRequestLeave: () => void;
-  onExitComplete?: () => void;
-  open: boolean;
-  progress: ConnectionProgress;
-  roomId: string;
-}) {
-  return (
-    <Dialog
-      open={open}
-      onExitComplete={onExitComplete}
-      onOpenChange={ignoreDialogOpenChange}
-      transitionDuration={0.18}
-    >
-      <DialogContent fadeDuration={0.18} fadeOnly aria-labelledby="connection-title" className="!max-w-2xl">
-        <ConnectionCardDetails error={error} locale={locale} onRequestLeave={onRequestLeave} progress={progress} roomId={roomId} />
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -951,7 +894,7 @@ const CHAT_RENDER_STEP = 50;
 // Slim hint above the chat composer while there is no peer transport. The
 // room number is already available in the header, so
 // this banner stays text-only.
-function ChatPresenceBanner({ locale, mode }: { locale: RoomLocale; mode: "solo" | "away" }) {
+function ChatPresenceBanner({ locale }: { locale: RoomLocale }) {
   const workspace = workspaceCopy[locale];
   return (
     <div
@@ -959,7 +902,7 @@ function ChatPresenceBanner({ locale, mode }: { locale: RoomLocale; mode: "solo"
       role="status"
     >
       <RiTimeLine aria-hidden="true" className="size-4 shrink-0" />
-      <span className="min-w-0">{mode === "solo" ? workspace.chatSoloWaiting : workspace.chatPeerAway}</span>
+      <span className="min-w-0">{workspace.chatSoloWaiting}</span>
     </div>
   );
 }
@@ -1050,7 +993,7 @@ function RoomHeaderConnectionControls({
           id={panelId}
           tabIndex={0}
         >
-          <ConnectionCardDetails error={null} locale={locale} peerPresence={peerPresence} progress={progress} roomId={roomId} showActions={false} />
+          <ConnectionCardDetails locale={locale} peerPresence={peerPresence} progress={progress} roomId={roomId} />
         </aside>
       ) : null}
     </div>
@@ -2758,7 +2701,6 @@ function RoomWorkspace({
   collaborationPeerCursor,
   fileTransfers,
   locale,
-  onExitComplete,
   onFeatureUsed,
   onLeave,
   onMarkChatMessageRead,
@@ -2804,7 +2746,6 @@ function RoomWorkspace({
   onVolumeChange,
   peerTyping,
   peerPresence,
-  open,
   progress,
   roomId,
   connectionRoute,
@@ -2818,7 +2759,6 @@ function RoomWorkspace({
   collaborationPeerCursor: boolean;
   fileTransfers: FileTransferSnapshot[];
   locale: RoomLocale;
-  onExitComplete?: () => void;
   onFeatureUsed: (feature: MeasuredFeature) => void;
   onLeave: () => void;
   onMarkChatMessageRead: (id: string, visibleImages: ReadonlySet<string>) => boolean;
@@ -2864,11 +2804,10 @@ function RoomWorkspace({
   onVolumeChange: (value: number) => void;
   peerTyping: boolean;
   peerPresence: PeerPresence;
-  open: boolean;
   progress: ConnectionProgress;
   roomId: string;
   connectionRoute: ConnectionRoute;
-  connectionNotice: string | null;
+  connectionNotice: ConnectionNotice | null;
   chatController: ChatController;
 }) {
   const copy = roomCopy[locale];
@@ -2963,11 +2902,11 @@ function RoomWorkspace({
   // #hash on entry (activeWorkspace already set) always wins.
   const soloChatAutoOpenRef = useRef(false);
   useEffect(() => {
-    if (!open || soloChatAutoOpenRef.current) return;
+    if (soloChatAutoOpenRef.current) return;
     if (peerPresence !== "solo" || activeWorkspace !== null) return;
     soloChatAutoOpenRef.current = true;
     activateWorkspace("chat");
-  }, [open, peerPresence, activeWorkspace]);
+  }, [peerPresence, activeWorkspace]);
 
   const pendingFileRequests = chatVisible ? 0 : fileTransfers.filter((file) => file.direction === "incoming" && file.state === "offered").length;
   const speakerActive = volume > 0 || screenShareVolume > 0 || sharedPlaybackVolume > 0;
@@ -2983,7 +2922,7 @@ function RoomWorkspace({
   const chatWorkspace = (
     <ChatWorkspace
       accent={theme.accent}
-      banner={peerPresence === "solo" || peerPresence === "away" ? <ChatPresenceBanner locale={locale} mode={peerPresence} /> : undefined}
+      banner={peerPresence === "solo" && !connectionNotice ? <ChatPresenceBanner locale={locale} /> : undefined}
       controller={chatController}
       emptyMessage={workspace.chatEmpty}
       fileActions={fileActions}
@@ -3026,7 +2965,7 @@ function RoomWorkspace({
   });
 
   return (
-    <Dialog fullScreen open={open} overlay={false} onExitComplete={onExitComplete} onOpenChange={ignoreDialogOpenChange}>
+    <Dialog fullScreen open overlay={false} onOpenChange={ignoreDialogOpenChange}>
       <DialogContent
         fadeOnly
         fullScreen
@@ -3064,11 +3003,14 @@ function RoomWorkspace({
             />
           </header>
 
-          {connectionNotice ? (
-            <div aria-live="polite" className="mt-3 rounded-xl border border-amber-200/15 bg-amber-100/[0.06] px-4 py-2 text-xs font-medium leading-relaxed tracking-[0.03em] text-amber-100/75" role="status">
-              {connectionNotice}
-            </div>
-          ) : null}
+          <div
+            aria-live="polite"
+            className="h-5 shrink-0 truncate text-xs leading-5 text-[var(--zest-ink-muted)]"
+            data-room-connection-notice={connectionNotice ? "" : undefined}
+            role={connectionNotice ? "status" : undefined}
+          >
+            {connectionNotice ? copy.connectionNotices[connectionNotice] : null}
+          </div>
 
           <main className="relative min-h-0 flex-1">
             <AutoTransition
@@ -3286,17 +3228,11 @@ function RoomFullContent({ locale, onLeave, roomId }: { locale: RoomLocale; onLe
 
 export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: string }) {
   const navigate = useNavigate();
-  // Start in the workspace: a solo visitor can chat (and leave messages)
-  // immediately while connection progress lives in the corner status card.
-  // The blocking ConnectionDialog is reserved for reconnect/leave/full phases.
-  const [dialogPhase, setDialogPhase] = useState<"connecting" | "closing-for-full" | "closing-for-leave" | "closing-for-ready" | "closing-for-reconnect" | "full" | "ready">("ready");
-  const dialogPhaseRef = useRef(dialogPhase);
-  dialogPhaseRef.current = dialogPhase;
+  const [roomFull, setRoomFull] = useState(false);
   const [peerPresence, setPeerPresence] = useState<PeerPresence>("solo");
   const peerEverConnectedRef = useRef(false);
   const [chatSeatAdmitted, setChatSeatAdmitted] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [connectionNotice, setConnectionNotice] = useState<string | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState<ConnectionNotice | null>(null);
   const [connectionRoute, setConnectionRoute] = useState<ConnectionRoute>("direct");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatComposerState, setChatComposerState] = useState(createEmptyChatComposerState);
@@ -3360,7 +3296,6 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
   const completedTransferIdsRef = useRef(new Set<string>());
   const connectionReportedRef = useRef(false);
   const peerTypingTimerRef = useRef<number | null>(null);
-  const reconnectDialogTimerRef = useRef<number | null>(null);
   const rawMicrophoneTrackRef = useRef<MediaStreamTrack | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
   const remoteScreenAudioRef = useRef<HTMLAudioElement>(null);
@@ -3472,7 +3407,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
 
   useEffect(() => {
     const manager = new FileTransferManager({
-      onError: (id, message) => setError(message),
+      onError: () => undefined, // Transfer errors are rendered with their file snapshots.
       onOffer: () => undefined,
       onRemove: (id) => {
         fileTransfersRef.current = fileTransfersRef.current.filter((file) => file.id !== id);
@@ -3872,10 +3807,6 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     };
   }, [roomId]);
 
-  useEffect(() => () => {
-    if (reconnectDialogTimerRef.current !== null) window.clearTimeout(reconnectDialogTimerRef.current);
-  }, []);
-
   const resumeRemoteAudio = () => {
     for (const audio of [remoteAudioRef.current, remoteScreenAudioRef.current, remotePlaybackAudioRef.current]) {
       if (audio) void audio.play().catch(() => undefined);
@@ -3964,26 +3895,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     peerEverConnectedRef.current = false;
     setPeerPresence("solo");
     setChatSeatAdmitted(false);
-    // Route a phase change through the blocking dialog's exit state. Its
-    // framer-motion exit animation is rAF-driven and NEVER completes in a
-    // hidden/background tab, so onExitComplete alone would strand the room on
-    // a blank screen; the timer (throttled but not frozen in background tabs)
-    // forces the resolved phase after a grace wait.
-    const transitionViaDialogExit = (closingPhase: "closing-for-full" | "closing-for-ready", resolvedPhase: "full" | "ready") => {
-      setDialogPhase(closingPhase);
-      window.setTimeout(() => {
-        setDialogPhase((current) => current === closingPhase ? resolvedPhase : current);
-      }, 450);
-    };
-    const showReconnectDialog = (detail = "Reconnecting signaling socket") => {
-      setError(detail);
-      setDialogPhase((current) => current === "ready" ? "closing-for-reconnect" : current === "closing-for-reconnect" ? current : "connecting");
-      if (reconnectDialogTimerRef.current !== null) window.clearTimeout(reconnectDialogTimerRef.current);
-      reconnectDialogTimerRef.current = window.setTimeout(() => {
-        reconnectDialogTimerRef.current = null;
-        setDialogPhase((current) => current === "closing-for-reconnect" ? "connecting" : current);
-      }, 180);
-    };
+    let hadConfirmedSeat = false;
     const session = new NativeWebRTCSession(
       roomId,
       setProgress,
@@ -3994,28 +3906,14 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
           connectionReportedRef.current = true;
           trackInsightEvent("p2p_session_connected", { locale });
         }
-        setError(null);
-        // Only route through the dialog-exit state when the blocking dialog is
-        // actually mounted (phase "connecting"). The workspace is the default
-        // phase now, and the dialog's AnimatePresence never fires
-        // onExitComplete for a dialog that never opened — a direct flip avoids
-        // stranding the room on a blank screen. "closing-for-reconnect" means
-        // the workspace is showing with a pending modal timer; settle on
-        // "ready" to cancel it.
-        if (dialogPhaseRef.current === "connecting") transitionViaDialogExit("closing-for-ready", "ready");
-        else setDialogPhase((current) => current === "closing-for-reconnect" ? "ready" : current);
       },
-      setError,
+      () => undefined, // Signaling errors are shown in the connection details.
       () => {
         session.close();
-        // From the blocking dialog let its exit animation run; from the
-        // workspace (dialog never opened) jump straight to the full screen.
-        if (dialogPhaseRef.current === "connecting") transitionViaDialogExit("closing-for-full", "full");
-        else setDialogPhase("full");
+        if (hadConfirmedSeat) setConnectionNotice("roomFull");
+        else setRoomFull(true);
       },
       () => {
-        // Stay in the workspace: the presence banner and corner status card
-        // take over, and queued messages sync when the peer returns.
         resetParticipantResources(session);
       },
       setConnectionRoute,
@@ -4048,55 +3946,20 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       },
       handleSharedPlaybackMessage,
       (status: SessionStatus) => {
-        if (status.seatState === "confirmed") for (const [id] of pendingChatUploadsRef.current) void processChatUpload(id);
-        if (status.p2pState === "connected") {
-          peerEverConnectedRef.current = true;
-          setPeerPresence("active");
-          setError(null);
-          if (status.signalingState === "reconnecting" || status.signalingState === "unavailable"
-            || status.seatState === "verification-required" || status.seatState === "expired") {
-            setConnectionNotice(locale === "zh"
-              ? status.seatState === "expired"
-                ? "房间席位已过期；当前端对端连接和传输仍保持可用。"
-                : status.seatState === "verification-required"
-                ? "房间席位正在重新验证；当前端对端连接和传输仍保持可用。"
-                : "信令正在重连；当前端对端连接和传输仍保持可用。"
-              : status.seatState === "expired"
-                ? "The room seat expired; the current peer connection and transfers remain available."
-                : status.seatState === "verification-required"
-                ? "Verifying the room seat; the current peer connection and transfers remain available."
-                : "Signaling is reconnecting; the current peer connection and transfers remain available.");
-          } else {
-            setConnectionNotice(null);
-          }
-          if (dialogPhaseRef.current === "connecting") transitionViaDialogExit("closing-for-ready", "ready");
-          else setDialogPhase((current) => current === "closing-for-reconnect" ? "ready" : current);
-          return;
+        if (status.seatState === "confirmed") {
+          hadConfirmedSeat = true;
+          setChatSeatAdmitted(true);
+          for (const [id] of pendingChatUploadsRef.current) void processChatUpload(id);
+        } else if (status.seatState === "replaced" || status.signalingState === "closed") {
+          setChatSeatAdmitted(false);
         }
-        setConnectionNotice(null);
-        if (status.p2pState === "negotiating" || status.p2pState === "recovering") setPeerPresence("connecting");
-        else setPeerPresence(peerEverConnectedRef.current ? "away" : "solo");
-        if (status.seatState === "confirmed") setChatSeatAdmitted(true);
-        else if (status.seatState === "replaced" || status.signalingState === "closed") setChatSeatAdmitted(false);
-        if (status.state === "reconnecting" || status.state === "reserved") {
-          if (dialogPhaseRef.current === "ready" && status.p2pState === "waiting") {
-            // Alone in the room with no peer transport to recover: keep the
-            // workspace so the visitor can keep leaving messages; surface a
-            // notice instead of the blocking dialog.
-            setConnectionNotice(localizedDetail(locale, status.detail ?? "Reconnecting signaling socket"));
-          } else {
-            showReconnectDialog(status.detail);
-          }
-          return;
-        }
-        if (status.state === "connected") setError(null);
-        if (status.state === "connected" && status.signalingState === "connected"
-          && status.seatState === "confirmed" && status.p2pState === "waiting") {
-          // Seat admitted and nobody else in the room: make sure the workspace
-          // is showing (e.g. returning from the reconnect dialog).
-          if (dialogPhaseRef.current === "connecting") transitionViaDialogExit("closing-for-ready", "ready");
-          else setDialogPhase((current) => current === "closing-for-reconnect" ? "ready" : current);
-        }
+
+        if (status.p2pState === "connected") peerEverConnectedRef.current = true;
+        const hadPeer = peerEverConnectedRef.current;
+        if (status.p2pState === "connected") setPeerPresence("active");
+        else if (status.p2pState === "negotiating" || status.p2pState === "recovering") setPeerPresence("connecting");
+        else setPeerPresence(hadPeer ? "away" : "solo");
+        setConnectionNotice((previous) => getConnectionNotice(status, hadPeer, previous));
       },
       () => {
         resetParticipantResources(session);
@@ -4709,15 +4572,15 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
   }, []);
 
   return (
-    <Layout title={dialogPhase === "ready" ? roomCopy[locale].roomTitle(roomId) : roomCopy[locale].pageTitle(roomId)}>
+    <Layout title={roomFull ? roomCopy[locale].pageTitle(roomId) : roomCopy[locale].roomTitle(roomId)}>
       <div className="contents" onClickCapture={resumeRemoteAudio}>
       <audio className="sr-only" autoPlay playsInline ref={remoteAudioRef} />
       <audio className="sr-only" autoPlay playsInline ref={remoteScreenAudioRef} />
       <audio className="sr-only" autoPlay playsInline ref={remotePlaybackAudioRef} />
       <video aria-hidden="true" className="sr-only" playsInline ref={sharedPlaybackElementRef} />
-      {dialogPhase === "full" ? (
+      {roomFull ? (
         <RoomFullContent locale={locale} onLeave={leave} roomId={roomId} />
-      ) : dialogPhase === "ready" || dialogPhase === "closing-for-reconnect" ? (
+      ) : (
         <RoomWorkspace
           canvasHasContent={canvasHasContent}
           chatMessages={chatMessages}
@@ -4770,27 +4633,12 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
           sharedPlaybackVolume={sharedPlaybackVolume}
           onSharedPlaybackVolumeChange={setSharedPlaybackVolume}
           videoQuality={videoQuality}
-          open={dialogPhase === "ready"}
           peerPresence={peerPresence}
           peerTyping={peerTyping}
           progress={progress}
           roomId={roomId}
           connectionRoute={connectionRoute}
           connectionNotice={connectionNotice}
-        />
-      ) : (
-        <ConnectionDialog
-          error={error}
-          locale={locale}
-          onExitComplete={() => {
-            if (dialogPhase === "closing-for-full") setDialogPhase("full");
-            if (dialogPhase === "closing-for-leave") leave();
-            if (dialogPhase === "closing-for-ready") setDialogPhase("ready");
-          }}
-          onRequestLeave={() => setDialogPhase("closing-for-leave")}
-          open={dialogPhase === "connecting"}
-          progress={progress}
-          roomId={roomId}
         />
       )}
       </div>

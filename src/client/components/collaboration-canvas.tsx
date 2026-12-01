@@ -10,11 +10,13 @@ import {
   RiZoomInLine,
   RiZoomOutLine,
 } from "@remixicon/react";
-import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import * as Y from "yjs";
+import { useIsPresent } from "framer-motion";
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type * as Y from "yjs";
 
+import { createCanvasStroke, installCanvasScriptApi, normalizeCanvasColor } from "../lib/canvas-script-api";
+import type { P2PCollaborationProvider } from "../lib/p2p-collaboration";
 import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
-import { P2PCollaborationProvider } from "../lib/p2p-collaboration";
 
 type Locale = "en" | "zh";
 type Point = { x: number; y: number };
@@ -39,11 +41,6 @@ const initialWorldHeight = 9_000;
 const minZoom = 0.01;
 const maxZoom = 5;
 
-function normalizeHex(value: string): string | null {
-  const candidate = value.trim().startsWith("#") ? value.trim() : `#${value.trim()}`;
-  return /^#[\da-f]{6}$/i.test(candidate) ? candidate.toUpperCase() : null;
-}
-
 function createPath(points: Point[]): string {
   if (!points.length) return "";
   if (points.length === 1) return `M ${points[0]!.x} ${points[0]!.y} l 0.01 0.01`;
@@ -55,6 +52,18 @@ function createPath(points: Point[]): string {
   }
   const last = points[points.length - 1]!;
   return `${path} L ${last.x} ${last.y}`;
+}
+
+function isNearStroke(point: Point, points: Point[], threshold: number): boolean {
+  return points.some((start, index) => {
+    const end = points[index + 1] ?? start;
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const lengthSquared = dx * dx + dy * dy;
+    const projection = lengthSquared ? ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared : 0;
+    const along = Math.max(0, Math.min(1, projection));
+    return Math.hypot(point.x - (start.x + along * dx), point.y - (start.y + along * dy)) <= threshold;
+  });
 }
 
 function readStrokes(strokes: Y.Array<Y.Map<unknown>>): Stroke[] {
@@ -90,6 +99,7 @@ function CanvasToolButton({ active = false, children, label, onClick }: { active
 }
 
 export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }: { accent: string; locale: Locale; onFeatureUsed: () => void; provider: P2PCollaborationProvider | null }) {
+  const isPresent = useIsPresent();
   const [color, setColor] = useState(accent);
   const [colorPickerOpen, setColorPickerOpen] = useState(false);
   const [hexInput, setHexInput] = useState(accent.toUpperCase());
@@ -100,8 +110,9 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
   const [version, setVersion] = useState(0);
   const [surfaceSize, setSurfaceSize] = useState({ height: initialWorldHeight, width: initialWorldWidth });
   const [camera, setCamera] = useState<Camera>({ x: 0, y: 0, zoom: 1 });
-  const activeStrokeRef = useRef<{ points: Y.Array<number>; stroke: Y.Map<unknown> } | null>(null);
+  const activeStrokePointsRef = useRef<Y.Array<number> | null>(null);
   const cameraRef = useRef(camera);
+  const onFeatureUsedRef = useRef(onFeatureUsed);
   const queuedPointsRef = useRef<number[]>([]);
   const flushFrameRef = useRef(0);
   const interactionRef = useRef<{ lastX: number; lastY: number; mode: "draw" | "pan" } | null>(null);
@@ -127,7 +138,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
     cameraRef.current = camera;
   }, [camera]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!strokes) {
       initialCameraSetRef.current = false;
       return;
@@ -147,6 +158,16 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
     resize();
     return () => observer.disconnect();
   }, [strokes]);
+
+  useLayoutEffect(() => {
+    onFeatureUsedRef.current = onFeatureUsed;
+  }, [onFeatureUsed]);
+
+  useLayoutEffect(() => {
+    const surface = surfaceRef.current;
+    if (!isPresent || !provider || !strokes || !surface) return;
+    return installCanvasScriptApi(provider.document, strokes, surface, () => onFeatureUsedRef.current());
+  }, [isPresent, provider, strokes]);
 
   if (!provider || !strokes) {
     return <div className="flex size-full items-center justify-center text-sm font-medium tracking-[0.05em] text-sky-100/55">{locale === "zh" ? "正在准备共享画板…" : "Preparing shared canvas…"}</div>;
@@ -169,11 +190,11 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
 
   const flushPoints = () => {
     flushFrameRef.current = 0;
-    const activeStroke = activeStrokeRef.current;
-    if (!activeStroke || !queuedPointsRef.current.length) return;
+    const activeStrokePoints = activeStrokePointsRef.current;
+    if (!activeStrokePoints || !queuedPointsRef.current.length) return;
     const points = queuedPointsRef.current;
     queuedPointsRef.current = [];
-    provider.document.transact(() => activeStroke.points.push(points));
+    provider.document.transact(() => activeStrokePoints.push(points));
   };
 
   const queuePoint = (point: Point) => {
@@ -185,7 +206,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
     const target = renderedStrokes.slice().reverse().find((stroke) => {
       if (stroke.deleted) return false;
       const threshold = Math.max(12 / cameraRef.current.zoom, stroke.size * 2.5);
-      return stroke.points.some((candidate) => Math.hypot(candidate.x - point.x, candidate.y - point.y) <= threshold);
+      return isNearStroke(point, stroke.points, threshold);
     });
     if (!target) return;
     const yStroke = strokes.toArray().find((stroke) => String(stroke.get("id")) === target.id);
@@ -208,18 +229,9 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
       return;
     }
     interactionRef.current = { lastX: event.clientX, lastY: event.clientY, mode: "draw" };
-    const stroke = new Y.Map<unknown>();
-    const points = new Y.Array<number>();
-    provider.document.transact(() => {
-      stroke.set("author", provider.document.clientID);
-      stroke.set("color", color);
-      stroke.set("deleted", false);
-      stroke.set("id", `${provider.document.clientID}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
-      stroke.set("points", points);
-      stroke.set("size", size);
-      strokes.push([stroke]);
-    });
-    activeStrokeRef.current = { points, stroke };
+    const { points, stroke } = createCanvasStroke(provider.document.clientID, color, size);
+    provider.document.transact(() => strokes.push([stroke]));
+    activeStrokePointsRef.current = points;
     onFeatureUsed();
     queuePoint(point);
   };
@@ -246,7 +258,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
       if (event.buttons) eraseAt(point);
       return;
     }
-    if (activeStrokeRef.current) queuePoint(point);
+    if (activeStrokePointsRef.current) queuePoint(point);
   };
 
   const finishStroke = () => {
@@ -254,7 +266,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
       window.cancelAnimationFrame(flushFrameRef.current);
       flushPoints();
     }
-    activeStrokeRef.current = null;
+    activeStrokePointsRef.current = null;
     interactionRef.current = null;
     setIsPanning(false);
   };
@@ -291,7 +303,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
   };
 
   const selectColor = (value: string) => {
-    const normalized = normalizeHex(value);
+    const normalized = normalizeCanvasColor(value);
     if (!normalized) return;
     setColor(normalized);
     setHexInput(normalized);
@@ -402,7 +414,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
                   onChange={(event) => {
                     const value = event.target.value.toUpperCase();
                     setHexInput(value);
-                    const normalized = normalizeHex(value);
+                    const normalized = normalizeCanvasColor(value);
                     if (normalized) setColor(normalized);
                   }}
                   spellCheck={false}

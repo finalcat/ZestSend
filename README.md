@@ -12,6 +12,35 @@ ZestSend 是一个开源的 WebRTC 点对点连接网页工具，可自行部署
 
 延续并改进了 [RavelloH/TimePulse](https://github.com/RavelloH/TimePulse) 的玻璃态设计美学。
 
+## 用脚本绘制画板
+
+进入房间并打开画板后，在浏览器开发者工具的 Console 里运行本地 AI 生成的 JavaScript。脚本可以调用 `window.zestSendCanvas`，例如这段代码会在可见区域中央画一间小屋。
+
+```js
+(() => {
+  const canvas = window.zestSendCanvas;
+  const { x, y, width, height } = canvas.getViewport();
+  const scale = Math.min(width, height) / 8;
+  const point = (column, row) => ({
+    x: x + width / 2 + column * scale,
+    y: y + height / 2 + row * scale,
+  });
+  canvas.drawStrokes([
+    { color: "#FB7185", size: 12, points: [point(-2, -1), point(0, -3), point(2, -1), point(-2, -1)] },
+    { color: "#38BDF8", size: 12, points: [point(-1.5, -1), point(-1.5, 2), point(1.5, 2), point(1.5, -1)] },
+    { color: "#FBBF24", size: 10, points: [point(-0.4, 2), point(-0.4, 0.5), point(0.4, 0.5), point(0.4, 2)] },
+  ]);
+})();
+```
+
+| 方法 | 用途 |
+| --- | --- |
+| `getViewport()` | 返回可见区域的 `{ x, y, width, height }`，均为画板坐标。`x` 向右，`y` 向下。 |
+| `drawStroke({ points, color?, size? })` | 按 `{ x, y }` 点数组画一条折线，返回笔划 ID。一个点画一个圆点，首尾点相同形成闭合轮廓。颜色使用六位 HEX，默认 `#38BDF8`。`size` 为正数，默认 `4`，实际线宽为 `size × 10` 个画板单位。 |
+| `drawStrokes(strokes)` | 批量绘制并按输入顺序返回笔划 ID。每次最多 64 条笔划、合计 1024 个点。输入无效时整批报错，大图可拆成多次调用。 |
+
+脚本笔划会在当前协作会话中同步给对方，也可用画板工具擦除或撤销自己的笔划。关闭再打开画板后，会话内的笔划仍在，脚本需要重新读取 `window.zestSendCanvas`。
+
 ## 部署
 
 本仓库同时使用两个 Cloudflare 账号。检查配置、部署或线上验收前，请先阅读 [双账号部署与验收规则](AGENTS.md)，核对账号、Worker、环境和完整域名。
