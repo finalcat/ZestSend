@@ -14,7 +14,7 @@ import { useIsPresent } from "framer-motion";
 import { type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type * as Y from "yjs";
 
-import { createCanvasStroke, installCanvasScriptApi, normalizeCanvasColor } from "../lib/canvas-script-api";
+import { cancelCanvasDrawQueue, createCanvasStroke, installCanvasScriptApi, normalizeCanvasColor } from "../lib/canvas-script-api";
 import type { P2PCollaborationProvider } from "../lib/p2p-collaboration";
 import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 
@@ -297,6 +297,7 @@ export function CollaborationCanvas({ accent, locale, onFeatureUsed, provider }:
   };
 
   const clear = () => {
+    cancelCanvasDrawQueue(provider.document);
     provider.document.transact(() => {
       strokes.forEach((stroke) => stroke.set("deleted", true));
     });

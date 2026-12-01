@@ -25,11 +25,11 @@ ZestSend 是一个开源的 WebRTC 点对点连接网页工具，可自行部署
     x: x + width / 2 + column * scale,
     y: y + height / 2 + row * scale,
   });
-  canvas.drawStrokes([
+  canvas.setDrawQueue([
     { color: "#FB7185", size: 12, points: [point(-2, -1), point(0, -3), point(2, -1), point(-2, -1)] },
     { color: "#38BDF8", size: 12, points: [point(-1.5, -1), point(-1.5, 2), point(1.5, 2), point(1.5, -1)] },
     { color: "#FBBF24", size: 10, points: [point(-0.4, 2), point(-0.4, 0.5), point(0.4, 0.5), point(0.4, 2)] },
-  ]);
+  ], { animate: true, durationMs: 2400 });
 })();
 ```
 
@@ -38,8 +38,12 @@ ZestSend 是一个开源的 WebRTC 点对点连接网页工具，可自行部署
 | `getViewport()` | 返回可见区域的 `{ x, y, width, height }`，均为画板坐标。`x` 向右，`y` 向下。 |
 | `drawStroke({ points, color?, size? })` | 按 `{ x, y }` 点数组画一条折线，返回笔划 ID。一个点画一个圆点，首尾点相同形成闭合轮廓。颜色使用六位 HEX，默认 `#38BDF8`。`size` 为正数，默认 `4`，实际线宽为 `size × 10` 个画板单位。 |
 | `drawStrokes(strokes)` | 批量绘制并按输入顺序返回笔划 ID。每次最多 64 条笔划、合计 1024 个点。输入无效时整批报错，大图可拆成多次调用。 |
+| `setDrawQueue(strokes, { animate?, durationMs? })` | 接收完整笔划数组。`animate` 默认为 `true`，按顺序逐段绘制。设为 `false` 时立即画出完整结果。`durationMs` 控制动画的目标时长，默认按点数估算为 0.6～12 秒。返回 Promise，画完时返回 `"completed"`，被替换或停止时返回 `"cancelled"`。 |
+| `cancelDrawQueue()` | 停止当前队列，保留已经画出的部分。 |
 
-脚本笔划会在当前协作会话中同步给对方，也可用画板工具擦除或撤销自己的笔划。关闭再打开画板后，会话内的笔划仍在，脚本需要重新读取 `window.zestSendCanvas`。
+现有脚本可以把最后的多次 `drawStrokes` 调用改成一次 `setDrawQueue(strokes)`。传入新队列会替换当前队列并保留已经画出的部分，调用 `setDrawQueue([])` 也可停止播放。点击本端的「清空画板」会先停止队列，再清除笔划。
+
+已连接的对方能看到轨迹逐步画出，和手绘笔划一样可以擦除或撤销自己的笔划。队列随当前协作会话运行，可以关闭画板再打开继续看进度。重开画板时，脚本需要重新读取 `window.zestSendCanvas`。
 
 ## 部署
 

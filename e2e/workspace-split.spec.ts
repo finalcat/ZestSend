@@ -302,6 +302,88 @@ test("draws and syncs scripted strokes through the canvas global API", async ({ 
   await expect(paths(bob)).toHaveCount(1);
 });
 
+test("plays queued strokes in order, supports immediate drawing, and cancels on clear", async ({ pair: { alice, bob } }) => {
+  const paths = (page: Page) => canvas(page).locator("> path");
+  const path = (page: Page, color: string) => canvas(page).locator(`> path[stroke="${color}"]`);
+  const waitForApi = () => expect.poll(() => alice.evaluate(() => typeof window.zestSendCanvas?.setDrawQueue)).toBe("function");
+  await enterCanvasSplit(alice);
+  await enterCanvasSplit(bob);
+  await waitForApi();
+
+  const playback = await alice.evaluateHandle(() => ({
+    result: window.zestSendCanvas!.setDrawQueue([
+      { color: "#FB7185", points: [{ x: 2500, y: 2000 }, { x: 8500, y: 2000 }] },
+      { color: "#A3E635", points: [{ x: 8500, y: 2000 }, { x: 9500, y: 2000 }, { x: 9500, y: 3000 }] },
+    ], { animate: true, durationMs: 4500 }),
+  }));
+  await expect.poll(() => bob.evaluate(() => {
+    const first = document.querySelector<SVGPathElement>('.zest-canvas-surface > path[stroke="#FB7185"]');
+    const second = document.querySelector('.zest-canvas-surface > path[stroke="#A3E635"]');
+    const length = first?.getTotalLength() ?? 0;
+    return length > 1 && length < 6000 && !second;
+  }), { timeout: 5000 }).toBe(true);
+
+  const invalidReplacementThrew = await alice.evaluate(() => {
+    try {
+      void window.zestSendCanvas!.setDrawQueue([{ points: [{ x: 0, y: Infinity }] }]);
+      return false;
+    } catch (error) {
+      return error instanceof TypeError;
+    }
+  });
+  expect(invalidReplacementThrew).toBe(true);
+
+  await dockButton(alice, "Canvas").click();
+  await expect(canvas(alice)).toHaveCount(0);
+  await expect(playback.evaluate(({ result }) => result)).resolves.toBe("completed");
+  await playback.dispose();
+  await expect(paths(bob)).toHaveCount(2);
+  expect(await path(bob, "#FB7185").evaluate((element) => (element as SVGPathElement).getTotalLength())).toBeCloseTo(6000, 0);
+  expect(await path(bob, "#A3E635").evaluate((element) => (element as SVGPathElement).getTotalLength())).toBeCloseTo(2000, 0);
+
+  await enterCanvasSplit(alice);
+  await waitForApi();
+  await expect(paths(alice)).toHaveCount(2);
+
+  const previous = await alice.evaluateHandle(() => ({
+    result: window.zestSendCanvas!.setDrawQueue([
+      { color: "#38BDF8", points: [{ x: 2500, y: 3000 }, { x: 8500, y: 3000 }] },
+    ], { durationMs: 12_000 }),
+  }));
+  await expect(path(bob, "#38BDF8")).toHaveCount(1);
+  const immediate = await alice.evaluate(() => {
+    const strokes = Array.from({ length: 65 }, (_, index) => {
+      const y = 4000 + index * 20;
+      return { color: "#F97316", points: [{ x: 2500, y }, { x: 3500, y: y + 100 }] };
+    });
+    return Promise.race([
+      window.zestSendCanvas!.setDrawQueue(strokes, { animate: false, durationMs: 60_000 }),
+      new Promise((resolve) => window.setTimeout(() => resolve("still playing"), 3000)),
+    ]);
+  });
+  expect(immediate).toBe("completed");
+  await expect(previous.evaluate(({ result }) => result)).resolves.toBe("cancelled");
+  await previous.dispose();
+
+  const immediatePaths = path(bob, "#F97316");
+  await expect(immediatePaths).toHaveCount(65);
+  await expect(immediatePaths.first()).toHaveAttribute("d", "M 2500 4000 L 3500 4100");
+  await expect(immediatePaths.last()).toHaveAttribute("d", "M 2500 5280 L 3500 5380");
+
+  const pending = await alice.evaluateHandle(() => ({
+    result: window.zestSendCanvas!.setDrawQueue([
+      { color: "#C084FC", points: [{ x: 2500, y: 4000 }, { x: 8500, y: 4000 }] },
+    ], { durationMs: 12_000 }),
+  }));
+  await expect(path(bob, "#C084FC")).toHaveCount(1);
+
+  await alice.getByRole("button", { name: "Clear canvas", exact: true }).click();
+  await expect(pending.evaluate(({ result }) => result)).resolves.toBe("cancelled");
+  await pending.dispose();
+  await expect(paths(alice)).toHaveCount(0);
+  await expect(paths(bob)).toHaveCount(0);
+});
+
 test("falls back to a single pane below lg and restores the split when wide again", async ({ page: alice }) => {
   await openSoloDesktopChat(alice);
   await enterCanvasSplit(alice);
