@@ -30,6 +30,7 @@ import {
 } from "react";
 import { motion } from "framer-motion";
 import Layout from "../components/Layout";
+import { AppVersionStatus } from "../components/app-version-status";
 import { appThemes, useTheme } from "../components/theme";
 import { CursorDrivenParticleTypography } from "../components/ui/cursor-driven-particle-typography";
 import { AutoResizer } from "../components/ui/auto-resizer";
@@ -932,6 +933,7 @@ export default function Home({ locale = "en" }: { locale?: HomeLocale }) {
     <Layout title={copy.title}>
       <section className="relative h-full min-h-0 w-full overflow-hidden" aria-labelledby="home-title">
         <h1 id="home-title" className="sr-only">{copy.heading}</h1>
+        <AppVersionStatus className="absolute inset-x-4 top-[calc(env(safe-area-inset-top)+1rem)] z-10 justify-end sm:inset-x-6" locale={locale} />
         <div className="absolute inset-x-0 top-[calc(50%_-_26rem)] h-[400px] sm:top-[calc(50%_-_27rem)]" aria-hidden="true">
           <CursorDrivenParticleTypography
             text="ZestSend"

@@ -70,6 +70,7 @@ import { type CSSProperties, type DragEventHandler, type ReactNode, useEffect, u
 import * as Y from "yjs";
 
 import Layout from "../components/Layout";
+import { AppVersionStatus } from "../components/app-version-status";
 import { ChatComposer, createEmptyChatComposerState, type ChatComposerState, type ChatComposerSubmit } from "../components/chat-composer";
 import { ChatFileMessage, type LocalChatFile } from "../components/chat-file-message";
 import { CHAT_IMAGE_MIN_VISIBLE_RATIO, ChatImageMessage, type LocalChatImagePreview } from "../components/chat-image-message";
@@ -3039,18 +3040,21 @@ function RoomWorkspace({
           transition={{ duration: 0.28, ease: "easeOut" }}
         >
           <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <motion.h1
-              animate={{ opacity: 1, x: 0 }}
-              className="bg-clip-text text-lg font-bold text-transparent sm:text-xl md:text-2xl"
-              initial={{ opacity: 0, x: -20 }}
-              style={{
-                backgroundImage: `linear-gradient(45deg, ${theme.accent}, ${theme.accent}66)`,
-                fontFamily: "'Aptos Display', 'Segoe UI', sans-serif",
-              }}
-              transition={{ duration: 0.5 }}
-            >
-              <a href="https://github.com/RavelloH/ZestSend" rel="noopener noreferrer" target="_blank">ZestSend</a>
-            </motion.h1>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <motion.h1
+                animate={{ opacity: 1, x: 0 }}
+                className="bg-clip-text text-lg font-bold text-transparent sm:text-xl md:text-2xl"
+                initial={{ opacity: 0, x: -20 }}
+                style={{
+                  backgroundImage: `linear-gradient(45deg, ${theme.accent}, ${theme.accent}66)`,
+                  fontFamily: "'Aptos Display', 'Segoe UI', sans-serif",
+                }}
+                transition={{ duration: 0.5 }}
+              >
+                <a href="https://github.com/RavelloH/ZestSend" rel="noopener noreferrer" target="_blank">ZestSend</a>
+              </motion.h1>
+              <AppVersionStatus locale={locale} />
+            </div>
             <RoomHeaderConnectionControls
               connectionRoute={connectionRoute}
               locale={locale}
@@ -3271,6 +3275,9 @@ function RoomFullContent({ locale, onLeave, roomId }: { locale: RoomLocale; onLe
           >
             {copy.returnHome}
           </button>
+          <div className="mt-4 flex justify-center">
+            <AppVersionStatus locale={locale} />
+          </div>
         </div>
       </DialogContent>
     </Dialog>
