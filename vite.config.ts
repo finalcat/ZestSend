@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type Plugin } from "vite";
+import { excalidrawArtBrushPlugin } from "./excalidraw-art-brush-plugin.ts";
 
 function readGitCommit(): string | undefined {
   const workersCommit = process.env.WORKERS_CI_COMMIT_SHA?.trim().toLowerCase();
@@ -44,7 +45,7 @@ function appVersionPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), cloudflare(), appVersionPlugin()],
+  plugins: [react(), cloudflare(), appVersionPlugin(), excalidrawArtBrushPlugin()],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src/client", import.meta.url)),

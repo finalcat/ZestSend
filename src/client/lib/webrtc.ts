@@ -687,7 +687,7 @@ export class NativeWebRTCSession {
     private readonly onChatTyping: () => void,
     private readonly onSharedPlaybackMessage: (message: SharedPlaybackMessage) => void,
     private readonly onStatus: (status: SessionStatus) => void = () => undefined,
-    private readonly onPeerReplaced: () => void = () => undefined,
+    private readonly onPeerReplaced: (sameSeat: boolean) => void = () => undefined,
   ) {
     this.resumeToken = v2ReadResumeToken(roomId);
     this.mediaTransport = new MediaTransport(
@@ -839,7 +839,9 @@ export class NativeWebRTCSession {
   }
   attachFileTransferManager(manager: FileTransferManager | null): void { this.fileTransferManager = manager; }
   get dataChannel(): RTCDataChannel | null { return this.channels.interactive; }
+  get localRoomSeatId(): string | null { return this.slotId; }
   get collaborationReady(): boolean { return this.channels.collaboration?.readyState === "open"; }
+  get collaborationBufferedAmount(): number { return this.channels.collaboration?.bufferedAmount ?? 0; }
   get media(): MediaTransport { return this.mediaTransport; }
   get lifecycle(): Pick<SessionStatus, "p2pState" | "remoteSeatState" | "seatState" | "signalingState"> {
     return {
@@ -1348,15 +1350,16 @@ export class NativeWebRTCSession {
   }
 
   private updateRemoteIdentity(slotId: string, peerSessionId?: string): void {
+    const sameSeat = this.rememberedRemoteSlotId === slotId;
     const replaced = this.rememberedRemoteSlotId !== null && (
-      this.rememberedRemoteSlotId !== slotId
+      !sameSeat
       || (peerSessionId !== undefined && this.remotePeerSessionId !== null && this.remotePeerSessionId !== peerSessionId)
     );
     this.remoteSlotId = slotId;
     this.rememberedRemoteSlotId = slotId;
     this.remotePeerSessionId = peerSessionId ?? this.remotePeerSessionId;
     if (replaced) {
-      this.onPeerReplaced();
+      this.onPeerReplaced(sameSeat);
       this.resetPeerForNegotiation();
     }
   }

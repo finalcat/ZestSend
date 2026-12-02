@@ -1,0 +1,10 @@
+.zest-canvas-sticky-note-draft {
+  position: absolute;
+  z-index: 2;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.zest-excalidraw[data-editor-theme="dark"] .zest-canvas-sticky-note-draft {
+  filter: invert(93%) hue-rotate(180deg);
+}

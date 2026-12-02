@@ -64,9 +64,9 @@ import {
 import NumberFlow, { NumberFlowGroup } from "@number-flow/react";
 import { useNavigate } from "@tanstack/react-router";
 import cuid from "cuid";
-import { AnimatePresence, motion } from "framer-motion";
-import { type CSSProperties, type DragEventHandler, type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
-import * as Y from "yjs";
+import { AnimatePresence, motion, useIsPresent } from "framer-motion";
+import { type CSSProperties, type DragEventHandler, type ReactNode, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 import Layout from "../components/Layout";
 import { AppVersionStatus } from "../components/app-version-status";
@@ -79,7 +79,6 @@ import type { PreparedChatImage } from "../lib/chat-images";
 import { createChatReply, isRichChatMessage, type ChatReply, type ChatBlock, type CloudChatFile, type CloudChatImage, type RichChatMessage } from "../../shared/chat-protocol";
 import { CHAT_FILE_MAX_BYTES, CHAT_FILES_MAX_BYTES, CHAT_ROOM_PENDING_FILE_BYTES, isChatFileName } from "../../shared/chat-file-limits";
 import { formatWorkspaceHash, parseWorkspaceHash, type SplitSideWorkspace, type WorkspaceId } from "../../shared/workspace-hash";
-import { CollaborationCanvas } from "../components/collaboration-canvas";
 import { CollaborationWorkspace } from "../components/collaboration-editor";
 import { useTheme } from "../components/theme";
 import { AutoTransition } from "../components/ui/auto-transition";
@@ -91,6 +90,7 @@ import { readStoredSplitRatio, SplitDivider, storeSplitRatio } from "../componen
 import { FileTransferManager, type FileTransferDiagnostics, type FileTransferSnapshot } from "../lib/file-transfer";
 import { trackInsightEvent } from "../lib/insightflare";
 import type { MediaTransport } from "../lib/media-transport";
+import { P2PCanvasProvider } from "../lib/p2p-canvas";
 import { P2PCollaborationProvider } from "../lib/p2p-collaboration";
 import type { SharedPlaybackCommand, SharedPlaybackMessage } from "../lib/shared-playback";
 import {
@@ -102,6 +102,11 @@ import {
   type SessionStatus,
   type WebRTCTransportDiagnostics,
 } from "../lib/webrtc";
+
+const CollaborationCanvas = lazy(async () => {
+  const { CollaborationCanvas } = await import("../components/collaboration-canvas");
+  return { default: CollaborationCanvas };
+});
 
 type StatusRowProps = {
   icon: typeof RiRouterLine;
@@ -289,6 +294,19 @@ function SplitWorkspaceLayout({ chat, dividerLabel, partner }: {
       <section className="h-full min-h-0 min-w-0 flex-1">{partner}</section>
     </div>
   );
+}
+
+const canvasHostClassName = "h-full min-h-0 min-w-0 w-full";
+
+function CanvasWorkspaceSlot({ attach }: { attach: (slot: HTMLDivElement) => (() => void) | undefined }) {
+  const slot = useRef<HTMLDivElement>(null);
+  const isPresent = useIsPresent();
+
+  useLayoutEffect(() => {
+    if (isPresent && slot.current) return attach(slot.current);
+  }, [attach, isPresent]);
+
+  return <div className={canvasHostClassName} ref={slot} />;
 }
 
 function WorkspaceEmptyState({ icon, message }: { icon: ReactNode; message: string }) {
@@ -2697,6 +2715,7 @@ function RoomWorkspace({
   chatMessages,
   chatSeatAdmitted,
   canvasHasContent,
+  canvasProvider,
   collaborationProvider,
   collaborationPeerCursor,
   fileTransfers,
@@ -2755,6 +2774,7 @@ function RoomWorkspace({
   chatMessages: ChatMessage[];
   chatSeatAdmitted: boolean;
   canvasHasContent: boolean;
+  canvasProvider: P2PCanvasProvider | null;
   collaborationProvider: P2PCollaborationProvider | null;
   collaborationPeerCursor: boolean;
   fileTransfers: FileTransferSnapshot[];
@@ -2836,6 +2856,27 @@ function RoomWorkspace({
   const [isExiting, setIsExiting] = useState(false);
   const exitTimerRef = useRef<number | null>(null);
   const observedChatMessageCount = useRef(chatMessages.length);
+  const canvasHostRef = useRef<HTMLDivElement | null>(null);
+  const [canvasMount, setCanvasMount] = useState<{ host: HTMLDivElement; provider: P2PCanvasProvider; roomId: string } | null>(null);
+  const attachCanvasSlot = useCallback((slot: HTMLDivElement) => {
+    if (!canvasProvider) return;
+    if (!canvasHostRef.current) {
+      canvasHostRef.current = document.createElement("div");
+      canvasHostRef.current.className = canvasHostClassName;
+    }
+    const host = canvasHostRef.current;
+    // Reparent a stable portal target so switching panes preserves editor state and history.
+    slot.append(host);
+    setCanvasMount((current) => current?.provider === canvasProvider && current.roomId === roomId
+      ? current : { host, provider: canvasProvider, roomId });
+    return () => {
+      // During a crossfade an incoming pane can attach before the outgoing pane cleans up.
+      if (host.parentElement !== slot) return;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && host.contains(focused)) focused.blur();
+      host.remove();
+    };
+  }, [canvasProvider, roomId]);
 
   useEffect(() => () => {
     if (exitTimerRef.current !== null) window.clearTimeout(exitTimerRef.current);
@@ -2919,6 +2960,28 @@ function RoomWorkspace({
     onPause: onPauseFile,
     onResend: onResendFile,
   };
+  const canvasLoading = (
+    <div role="status" className="flex size-full items-center justify-center text-sm font-medium text-[var(--zest-ink-muted)]">
+      {locale === "zh" ? "正在准备共享画板…" : "Preparing shared canvas…"}
+    </div>
+  );
+  const canvasWorkspace = canvasProvider ? <CanvasWorkspaceSlot attach={attachCanvasSlot} /> : canvasLoading;
+  const canvasVisible = visibleWorkspaceIds.has("canvas") && !isExiting;
+  const canvasEditor = canvasMount && canvasMount.provider === canvasProvider && canvasMount.roomId === roomId ? createPortal(
+    <Suspense fallback={canvasLoading}>
+      <CollaborationCanvas
+        accent={theme.accent}
+        key={canvasProvider.elements.doc?.clientID}
+        locale={locale}
+        onFeatureUsed={() => onFeatureUsed("canvas")}
+        provider={canvasProvider}
+        theme={theme.scheme === "light" ? "light" : "dark"}
+        visible={canvasVisible}
+      />
+    </Suspense>,
+    canvasMount.host,
+  ) : null;
+
   const chatWorkspace = (
     <ChatWorkspace
       accent={theme.accent}
@@ -3026,9 +3089,7 @@ function RoomWorkspace({
                   dividerLabel={workspace.splitDivider}
                   partner={splitPartner === "collaborate" ? (
                     <CollaborationWorkspace accent={theme.accent} locale={locale} onFeatureUsed={() => onFeatureUsed("collaborate")} provider={collaborationProvider} />
-                  ) : (
-                    <CollaborationCanvas accent={theme.accent} key={collaborationProvider?.document.clientID ?? "pending"} locale={locale} onFeatureUsed={() => onFeatureUsed("canvas")} provider={collaborationProvider} />
-                  )}
+                  ) : canvasWorkspace}
                 />
               ) : activeWorkspace === null ? (
                 <section className="flex min-h-0 w-full flex-1 items-center justify-center py-6 text-center">
@@ -3109,9 +3170,7 @@ function RoomWorkspace({
                       />
                     ) : activeWorkspace === "collaborate" ? (
                       <CollaborationWorkspace accent={theme.accent} locale={locale} onFeatureUsed={() => onFeatureUsed("collaborate")} provider={collaborationProvider} />
-                    ) : activeWorkspace === "canvas" ? (
-                      <CollaborationCanvas accent={theme.accent} key={collaborationProvider?.document.clientID ?? "pending"} locale={locale} onFeatureUsed={() => onFeatureUsed("canvas")} provider={collaborationProvider} />
-                    ) : (
+                    ) : activeWorkspace === "canvas" ? canvasWorkspace : (
                       <div className="mx-auto max-w-xl text-center">
                         <Icon aria-hidden="true" className="mx-auto size-10 text-sky-200" />
                         <h1 id="connection-ready-title" className="zest-room-heading mt-5 text-3xl font-bold tracking-[0.04em] text-sky-50">{title}</h1>
@@ -3123,6 +3182,7 @@ function RoomWorkspace({
                 );
               })()}
             </AutoTransition>
+            {canvasEditor}
           </main>
 
           {activeWorkspace !== "video" ? <FloatingVideoSidecars media={media} locale={locale} onFocus={(tileId) => {
@@ -3268,6 +3328,8 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
   const [fileTransfers, setFileTransfers] = useState<FileTransferSnapshot[]>([]);
   const usedFeaturesRef = useRef(new Set<MeasuredFeature>());
   const [canvasHasContent, setCanvasHasContent] = useState(false);
+  const [canvasProvider, setCanvasProvider] = useState<P2PCanvasProvider | null>(null);
+  const canvasProviderRef = useRef<P2PCanvasProvider | null>(null);
   const [collaborationProvider, setCollaborationProvider] = useState<P2PCollaborationProvider | null>(null);
   const collaborationProviderRef = useRef<P2PCollaborationProvider | null>(null);
   const [collaborationPeerCursor, setCollaborationPeerCursor] = useState(false);
@@ -3328,21 +3390,18 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
   }, [collaborationProvider]);
 
   useEffect(() => {
-    if (!collaborationProvider) {
+    if (!canvasProvider) {
       setCanvasHasContent(false);
       return;
     }
-    const strokes = collaborationProvider.document.getArray<Y.Map<unknown>>("zestsend-canvas-strokes");
+    const elements = canvasProvider.elements;
     const refreshCanvasContent = () => {
-      const hasContent = strokes.toArray().some((stroke) => (
-        !stroke.get("deleted") && ((stroke.get("points") as Y.Array<number> | undefined)?.length ?? 0) > 0
-      ));
-      setCanvasHasContent((current) => current === hasContent ? current : hasContent);
+      setCanvasHasContent(Array.from(elements.values()).some((element) => element?.isDeleted === false));
     };
-    strokes.observeDeep(refreshCanvasContent);
+    elements.observe(refreshCanvasContent);
     refreshCanvasContent();
-    return () => strokes.unobserveDeep(refreshCanvasContent);
-  }, [collaborationProvider]);
+    return () => elements.unobserve(refreshCanvasContent);
+  }, [canvasProvider]);
   const [progress, setProgress] = useState<ConnectionProgress>({
     websocket: { state: "pending", detail: "Waiting for signaling socket" },
     resource: { state: "pending", detail: "Waiting to request Cloudflare resources" },
@@ -3387,12 +3446,22 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     && scope.session.media === scope.media
   );
 
-  const replaceCollaborationProvider = (session: NativeWebRTCSession) => {
+  const replaceCanvasProvider = (session: NativeWebRTCSession) => {
+    if (sessionRef.current !== session) return;
+    canvasProviderRef.current?.destroy();
+    const canvas = new P2PCanvasProvider(session);
+    canvasProviderRef.current = canvas;
+    setCanvasProvider(canvas);
+  };
+
+  const replaceRoomProviders = (session: NativeWebRTCSession, keepCanvas = false) => {
     if (sessionRef.current !== session) return;
     collaborationProviderRef.current?.destroy();
     const provider = new P2PCollaborationProvider(session);
     collaborationProviderRef.current = provider;
     setCollaborationProvider(provider);
+
+    if (!keepCanvas) replaceCanvasProvider(session);
   };
 
   const reportFeatureUsage = (feature: MeasuredFeature) => {
@@ -3851,10 +3920,10 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     if (element) element.volume = sharedPlaybackVolume;
   }, [sharedPlaybackVolume]);
 
-  const resetParticipantResources = (session: NativeWebRTCSession): boolean => {
+  const resetParticipantResources = (session: NativeWebRTCSession, keepCanvas = false): boolean => {
     if (sessionRef.current !== session) return false;
     renewPeerSessionScope();
-    replaceCollaborationProvider(session);
+    replaceRoomProviders(session, keepCanvas);
     if (peerTypingTimerRef.current !== null) window.clearTimeout(peerTypingTimerRef.current);
     peerTypingTimerRef.current = null;
     setPeerTyping(false);
@@ -3896,6 +3965,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     setPeerPresence("solo");
     setChatSeatAdmitted(false);
     let hadConfirmedSeat = false;
+    let canvasSeat: string | null = null;
     const session = new NativeWebRTCSession(
       roomId,
       setProgress,
@@ -3947,6 +4017,9 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       handleSharedPlaybackMessage,
       (status: SessionStatus) => {
         if (status.seatState === "confirmed") {
+          const seat = session.localRoomSeatId;
+          if (canvasSeat && seat && canvasSeat !== seat) replaceCanvasProvider(session);
+          canvasSeat = seat;
           hadConfirmedSeat = true;
           setChatSeatAdmitted(true);
           for (const [id] of pendingChatUploadsRef.current) void processChatUpload(id);
@@ -3961,8 +4034,8 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
         else setPeerPresence(hadPeer ? "away" : "solo");
         setConnectionNotice((previous) => getConnectionNotice(status, hadPeer, previous));
       },
-      () => {
-        resetParticipantResources(session);
+      (sameSeat) => {
+        resetParticipantResources(session, sameSeat);
       },
     );
     sessionRef.current = session;
@@ -3970,7 +4043,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
     const unsubscribeReplyCapabilities = session.subscribeChatReplySupport(() => resumeChatMessages(session));
     const unsubscribeFileCapabilities = session.subscribeChatFileSupport(() => resumeChatMessages(session));
     connectionReportedRef.current = false;
-    replaceCollaborationProvider(session);
+    replaceRoomProviders(session);
     setMediaTransport(session.media);
     const unsubscribeMedia = session.media.subscribe(() => {
       setRemoteAudioVersion((version) => version + 1);
@@ -4014,6 +4087,9 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
         collaborationProviderRef.current?.destroy();
         collaborationProviderRef.current = null;
         setCollaborationProvider(null);
+        canvasProviderRef.current?.destroy();
+        canvasProviderRef.current = null;
+        setCanvasProvider(null);
       }
       setMediaTransport(null);
       setMicrophoneActive(false);
@@ -4583,6 +4659,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       ) : (
         <RoomWorkspace
           canvasHasContent={canvasHasContent}
+          canvasProvider={canvasProvider}
           chatMessages={chatMessages}
           chatSeatAdmitted={chatSeatAdmitted}
           collaborationProvider={collaborationProvider}

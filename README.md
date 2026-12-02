@@ -12,38 +12,37 @@ ZestSend 是一个开源的 WebRTC 点对点连接网页工具，可自行部署
 
 延续并改进了 [RavelloH/TimePulse](https://github.com/RavelloH/TimePulse) 的玻璃态设计美学。
 
-## 用脚本绘制画板
+## 房间画板
 
-进入房间并打开画板后，在浏览器开发者工具的 Console 里运行本地 AI 生成的 JavaScript。脚本可以调用 `window.zestSendCanvas`，例如这段代码会在可见区域中央画一间小屋。
+打开「画板」即可手绘、添加图形和文字、创建便签、插入图片或嵌入公开 HTTPS 网页。双方使用支持 Excalidraw 画板的版本时，图元和画板图片通过房间的 WebRTC 连接同步，内容保存在当前协作会话中。 画板支持 PNG、JPEG、WebP 和 GIF，单张上限 4 MiB。
+
+网页卡片会同步给对方。每位参与者点击「加载预览」后，浏览器才会访问目标网页。卡片也提供在新标签页打开的入口。
+
+### 用脚本绘制画板
+
+进入房间并打开画板，在浏览器开发者工具的 Console 运行本地 JavaScript。`getViewport()` 返回可见区域的场景坐标，可用来居中或按视口缩放。
 
 ```js
-(() => {
-  const canvas = window.zestSendCanvas;
-  const { x, y, width, height } = canvas.getViewport();
-  const scale = Math.min(width, height) / 8;
-  const point = (column, row) => ({
-    x: x + width / 2 + column * scale,
-    y: y + height / 2 + row * scale,
-  });
-  canvas.setDrawQueue([
-    { color: "#FB7185", size: 12, points: [point(-2, -1), point(0, -3), point(2, -1), point(-2, -1)] },
-    { color: "#38BDF8", size: 12, points: [point(-1.5, -1), point(-1.5, 2), point(1.5, 2), point(1.5, -1)] },
-    { color: "#FBBF24", size: 10, points: [point(-0.4, 2), point(-0.4, 0.5), point(0.4, 0.5), point(0.4, 2)] },
-  ], { animate: true, durationMs: 2400 });
-})();
+const canvas = window.zestSendCanvas;
+const { x, y, width, height } = canvas.getViewport();
+const left = x + width / 2 - 120;
+const top = y + height / 2 - 60;
+await canvas.draw([
+  { type: "rectangle", x: left, y: top, width: 240, height: 120, fillColor: "#ffdf6b" },
+  { type: "text", x: left + 28, y: top + 40, text: "脚本绘图", fontSize: 24 },
+], { animate: true, durationMs: 1_500 });
 ```
 
-| 方法 | 用途 |
-| --- | --- |
-| `getViewport()` | 返回可见区域的 `{ x, y, width, height }`，均为画板坐标。`x` 向右，`y` 向下。 |
-| `drawStroke({ points, color?, size? })` | 按 `{ x, y }` 点数组画一条折线，返回笔划 ID。一个点画一个圆点，首尾点相同形成闭合轮廓。颜色使用六位 HEX，默认 `#38BDF8`。`size` 为正数，默认 `4`，实际线宽为 `size × 10` 个画板单位。 |
-| `drawStrokes(strokes)` | 批量绘制并按输入顺序返回笔划 ID。每次最多 64 条笔划、合计 1024 个点。输入无效时整批报错，大图可拆成多次调用。 |
-| `setDrawQueue(strokes, { animate?, durationMs? })` | 接收完整笔划数组。`animate` 默认为 `true`，按顺序逐段绘制。设为 `false` 时立即画出完整结果。`durationMs` 控制动画的目标时长，默认按点数估算为 0.6～12 秒。返回 Promise，画完时返回 `"completed"`，被替换或停止时返回 `"cancelled"`。 |
-| `cancelDrawQueue()` | 停止当前队列，保留已经画出的部分。 |
+`animate: false` 会一次提交，整批可以一次撤销。`animate: true` 会按顺序分批绘制，双方逐批看到可编辑的图元。队列在切到聊天后继续，`cancelDrawQueue()` 停止后续绘制并保留已提交部分。`draw()` 返回 `{ status, elementIds }`，状态为 `completed` 或 `cancelled`，图元 ID 对应已提交的部分。
 
-现有脚本可以把最后的多次 `drawStrokes` 调用改成一次 `setDrawQueue(strokes)`。传入新队列会替换当前队列并保留已经画出的部分，调用 `setDrawQueue([])` 也可停止播放。点击本端的「清空画板」会先停止队列，再清除笔划。
+| 命令 | 位置和内容 | 可选样式 |
+| --- | --- | --- |
+| `stroke` | `points: [{ x, y, pressure? }]` | `brush` 可选 `native`、`round`、`soft-round`、`tapered`。也可传 `color`、`width`、`opacity`。艺术画笔另支持 `hardness`、`startTaper`、`endTaper`。 |
+| `rectangle`、`diamond`、`ellipse` | `x`、`y`、`width`、`height` | `strokeColor`、`strokeWidth`、`fillColor`、`opacity` |
+| `line`、`arrow` | `points: [{ x, y }]` | `strokeColor`、`strokeWidth`、`opacity` |
+| `text` | `x`、`y`、`text`，用 `\n` 换行 | `fontSize`、`color`、`align`、`opacity` |
 
-已连接的对方能看到轨迹逐步画出，和手绘笔划一样可以擦除或撤销自己的笔划。队列随当前协作会话运行，可以关闭画板再打开继续看进度。重开画板时，脚本需要重新读取 `window.zestSendCanvas`。
+压感使用 0 到 1，不透明度、硬度和渐细使用 0 到 100。单次调用最多提交 2,000 个图元和 32,000 个点，单条文字最多 4,000 个 UTF-16 代码单元，整批文字最多 128,000 个。旧版 `drawStroke`、`drawStrokes` 和 `setDrawQueue` 仍可调用。
 
 ## 部署
 

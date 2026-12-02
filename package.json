@@ -29,6 +29,7 @@
     }
   },
   "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
     "@number-flow/react": "^0.6.2",
     "@remixicon/react": "^4.9.0",
     "@tanstack/react-router": "^1.170.25",

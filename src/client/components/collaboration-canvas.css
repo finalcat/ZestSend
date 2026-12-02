@@ -1,0 +1,272 @@
+.zest-excalidraw {
+  --board-panel: #12192a;
+  --board-ink: #e9effb;
+  --board-line: #ffffff24;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  isolation: isolate;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: calc(100% - clamp(6rem, 7vh, 7rem));
+  overflow: hidden;
+  border: 1px solid var(--board-line);
+  border-radius: var(--zest-radius-panel, 1rem);
+  background: var(--board-panel);
+  color: var(--board-ink);
+}
+
+.zest-excalidraw[data-editor-theme="light"] {
+  --board-panel: #f6f8fc;
+  --board-ink: #28334b;
+  --board-line: #192c5129;
+}
+
+.zest-excalidraw[data-exiting] {
+  pointer-events: none;
+}
+
+.zest-excalidraw-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 2rem;
+  padding: 0.28rem 0.65rem;
+  border: 1px solid var(--board-line, currentColor);
+  border-radius: 0.5rem;
+  color: inherit;
+  font-size: 0.8rem;
+  line-height: 1.25;
+}
+
+.zest-excalidraw-tool svg {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+
+.zest-excalidraw-tool:hover:not(:disabled),
+.zest-excalidraw-tool:focus-visible {
+  background: color-mix(in srgb, var(--zest-canvas-accent, currentColor) 14%, transparent);
+  border-color: var(--zest-canvas-accent, currentColor);
+}
+
+.zest-excalidraw-tool:disabled {
+  opacity: 0.6;
+}
+
+.zest-excalidraw-surface {
+  position: relative;
+  container-type: inline-size;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.zest-excalidraw .excalidraw {
+  position: absolute;
+  inset: 0;
+}
+
+.zest-excalidraw-art-draft {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.zest-excalidraw[data-editor-theme="dark"] .zest-excalidraw-art-draft {
+  filter: invert(93%) hue-rotate(180deg);
+}
+
+.zest-excalidraw .App-toolbar:has(.zest-excalidraw-toolbar-extension) {
+  inline-size: max-content;
+  max-inline-size: calc(100cqi - 0.75rem);
+}
+
+@container (max-width: 820px) {
+  .zest-excalidraw .App-menu_top:has(.zest-excalidraw-toolbar-extension) {
+    grid-template-columns: minmax(var(--lg-button-size), 1fr) minmax(0, max-content) minmax(var(--lg-button-size), 1fr);
+    column-gap: 0.5rem;
+  }
+
+  .zest-excalidraw .App-menu_top .App-toolbar:has(.zest-excalidraw-toolbar-extension) {
+    max-inline-size: calc(100cqi - 2 * (var(--editor-container-padding) + var(--lg-button-size) + 0.5rem));
+  }
+}
+
+.zest-excalidraw .App-toolbar .Stack_horizontal:has(> .zest-excalidraw-toolbar-extension) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+}
+
+.zest-excalidraw-toolbar-extension {
+  display: inline-flex;
+  gap: calc(var(--space-factor) * var(--gap));
+}
+
+.zest-excalidraw-asset-notice {
+  position: absolute;
+  z-index: 5;
+  inset-block-end: 4rem;
+  inset-inline: 0.5rem;
+  width: fit-content;
+  max-width: calc(100% - 1rem);
+  margin-inline: auto;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid var(--board-line);
+  border-radius: 0.5rem;
+  background: var(--board-panel);
+  pointer-events: none;
+}
+
+/* The pinned SDK hard-codes these items outside its public UI options. */
+.zest-excalidraw .App-toolbar__extra-tools-trigger,
+.zest-excalidraw .default-sidebar-trigger,
+.zest-excalidraw .excalidraw__embeddable-hint,
+.zest-excalidraw .excalidraw-hyperlinkContainer,
+.zest-excalidraw .context-menu > :is(
+  [data-testid="addToLibrary"],
+  [data-testid="copyAsPng"],
+  [data-testid="copyAsSvg"],
+  [data-testid="copyElementLink"],
+  [data-testid="hyperlink"],
+  [data-testid="linkToElement"],
+  [data-testid="removeAllElementsFromFrame"],
+  [data-testid="selectAllElementsInFrame"],
+  [data-testid="stats"],
+  [data-testid="viewMode"],
+  [data-testid="wrapSelectionInFrame"],
+  [data-testid="zenMode"]
+) {
+  display: none;
+}
+
+.zest-excalidraw-webpage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--board-line);
+  border-radius: 0.5rem;
+  background: var(--board-panel);
+  color: var(--board-ink);
+}
+
+.zest-excalidraw-webpage:has(iframe) {
+  justify-content: flex-start;
+}
+
+.zest-excalidraw-webpage-controls {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.45rem;
+}
+
+.zest-excalidraw-webpage-host {
+  flex-basis: 100%;
+  overflow: hidden;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zest-excalidraw-webpage-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--board-line);
+  border-radius: 0.4rem;
+  color: var(--board-ink);
+  font-size: 0.7rem;
+  text-decoration: none;
+  pointer-events: auto;
+}
+
+.zest-excalidraw-webpage-action:hover,
+.zest-excalidraw-webpage-action:focus-visible {
+  border-color: var(--zest-canvas-accent, currentColor);
+}
+
+.zest-excalidraw-webpage-action svg {
+  width: 0.8rem;
+  height: 0.8rem;
+}
+
+.zest-excalidraw-webpage-preview {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: white;
+}
+
+.excalidraw .zest-excalidraw-web-editor {
+  position: absolute;
+  z-index: 6;
+  padding: 0.25rem;
+  color: var(--text-primary-color);
+}
+
+.excalidraw .zest-excalidraw-web-editor:has(.zest-excalidraw-web-form) {
+  width: min(20rem, calc(100% - 1rem));
+}
+
+.zest-excalidraw-web-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.zest-excalidraw-web-form input {
+  min-width: 0;
+  height: 2rem;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--input-border-color);
+  border-radius: var(--border-radius-md);
+  background-color: var(--input-bg-color);
+  color: var(--text-primary-color);
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.zest-excalidraw-web-cancel {
+  display: grid;
+  width: 1.5rem;
+  height: 2rem;
+  place-items: center;
+  border-radius: var(--border-radius-md);
+  color: var(--text-primary-color);
+}
+
+.zest-excalidraw-web-cancel:hover {
+  background-color: var(--button-hover-bg);
+}
+
+.zest-excalidraw-web-form .zest-excalidraw-error {
+  grid-column: 1 / -1;
+  padding: 0.125rem 0.375rem;
+  color: var(--color-danger);
+}
+
+.zest-excalidraw-error {
+  color: light-dark(#a12e20, #ffae9f);
+  font-size: 0.78rem;
+}
