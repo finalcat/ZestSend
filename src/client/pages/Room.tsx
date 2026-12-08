@@ -50,6 +50,7 @@ import {
   RiLock2Fill,
   RiLoader4Line,
   RiBrushLine,
+  RiCalendarLine,
   RiCameraLine,
   RiCameraOffLine,
   RiCameraSwitchLine,
@@ -74,10 +75,12 @@ import { ChatComposer, createEmptyChatComposerState, type ChatComposerState, typ
 import { ChatFileMessage, type LocalChatFile } from "../components/chat-file-message";
 import { CHAT_IMAGE_MIN_VISIBLE_RATIO, ChatImageMessage, type LocalChatImagePreview } from "../components/chat-image-message";
 import { ChatReplyCard } from "../components/chat-reply-card";
+import { RoomCalendar } from "../components/room-calendar";
 import { ChatImageAssetStore, ChatImageUploadQueue, ChatImageRequestError, chatImageErrorText } from "../lib/chat-image-client";
 import type { PreparedChatImage } from "../lib/chat-images";
 import { createChatReply, isRichChatMessage, type ChatReply, type ChatBlock, type CloudChatFile, type CloudChatImage, type RichChatMessage } from "../../shared/chat-protocol";
 import { CHAT_FILE_MAX_BYTES, CHAT_FILES_MAX_BYTES, CHAT_ROOM_PENDING_FILE_BYTES, isChatFileName } from "../../shared/chat-file-limits";
+import { ROOM_CALENDAR_ROOM_ID } from "../../shared/room-calendar-protocol";
 import { formatWorkspaceHash, parseWorkspaceHash, type SplitSideWorkspace, type WorkspaceId } from "../../shared/workspace-hash";
 import { CollaborationWorkspace } from "../components/collaboration-editor";
 import { useTheme } from "../components/theme";
@@ -2714,6 +2717,7 @@ function FileWorkspace({ accent, actions, files, locale, onOffer, ready }: {
 function RoomWorkspace({
   chatMessages,
   chatSeatAdmitted,
+  calendar,
   canvasHasContent,
   canvasProvider,
   collaborationProvider,
@@ -2773,6 +2777,7 @@ function RoomWorkspace({
 }: {
   chatMessages: ChatMessage[];
   chatSeatAdmitted: boolean;
+  calendar?: ReactNode;
   canvasHasContent: boolean;
   canvasProvider: P2PCanvasProvider | null;
   collaborationProvider: P2PCollaborationProvider | null;
@@ -3056,6 +3061,7 @@ function RoomWorkspace({
                 <a href="https://github.com/RavelloH/ZestSend" rel="noopener noreferrer" target="_blank">ZestSend</a>
               </motion.h1>
               <AppVersionStatus locale={locale} />
+              {calendar}
             </div>
             <RoomHeaderConnectionControls
               connectionRoute={connectionRoute}
@@ -3292,6 +3298,9 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
   const [peerPresence, setPeerPresence] = useState<PeerPresence>("solo");
   const peerEverConnectedRef = useRef(false);
   const [chatSeatAdmitted, setChatSeatAdmitted] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [calendarConnection, setCalendarConnection] = useState<{ session: NativeWebRTCSession; ready: boolean; hasUpcomingMarks: boolean } | null>(null);
+  const calendarNoticeId = useId();
   const [connectionNotice, setConnectionNotice] = useState<ConnectionNotice | null>(null);
   const [connectionRoute, setConnectionRoute] = useState<ConnectionRoute>("direct");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -4016,6 +4025,15 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       },
       handleSharedPlaybackMessage,
       (status: SessionStatus) => {
+        if (roomId === ROOM_CALENDAR_ROOM_ID) {
+          const ready = status.seatState === "confirmed" && status.signalingState === "connected";
+          const hasUpcomingMarks = session.calendarHasUpcomingMarks;
+          setCalendarConnection((current) => {
+            if (!session.calendarAvailable) return null;
+            if (current?.session === session && current.ready === ready && current.hasUpcomingMarks === hasUpcomingMarks) return current;
+            return { session, ready, hasUpcomingMarks };
+          });
+        }
         if (status.seatState === "confirmed") {
           const seat = session.localRoomSeatId;
           if (canvasSeat && seat && canvasSeat !== seat) replaceCanvasProvider(session);
@@ -4039,6 +4057,13 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       },
     );
     sessionRef.current = session;
+    const unsubscribeCalendar = roomId === ROOM_CALENDAR_ROOM_ID ? session.subscribeCalendar((message) => {
+      if (message.type !== "calendar-presence") return;
+      setCalendarConnection((current) => {
+        if (current?.session !== session || current.hasUpcomingMarks === message.hasUpcomingMarks) return current;
+        return { ...current, hasUpcomingMarks: message.hasUpcomingMarks };
+      });
+    }) : undefined;
     const unsubscribeChatCapabilities = session.subscribeChatImageSupport(() => resumeChatMessages(session));
     const unsubscribeReplyCapabilities = session.subscribeChatReplySupport(() => resumeChatMessages(session));
     const unsubscribeFileCapabilities = session.subscribeChatFileSupport(() => resumeChatMessages(session));
@@ -4071,6 +4096,7 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
       if (pageHidden) session.suspend();
       else session.close();
       unsubscribeMedia();
+      unsubscribeCalendar?.();
       unsubscribeChatCapabilities();
       unsubscribeReplyCapabilities();
       unsubscribeFileCapabilities();
@@ -4658,6 +4684,38 @@ export default function Room({ locale, roomId }: { locale: RoomLocale; roomId: s
         <RoomFullContent locale={locale} onLeave={leave} roomId={roomId} />
       ) : (
         <RoomWorkspace
+          calendar={calendarConnection && (
+            <>
+              <button
+                aria-describedby={calendarConnection.hasUpcomingMarks ? calendarNoticeId : undefined}
+                aria-expanded={calendarOpen}
+                aria-haspopup="dialog"
+                aria-label={locale === "zh" ? "日历" : "Calendar"}
+                className={`glass inline-flex min-h-8 items-center gap-1.5 whitespace-nowrap rounded-xl px-2 text-xs font-bold text-[var(--zest-ink-muted)] hover:text-[var(--zest-ink-strong)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sky-100/60 sm:px-3${calendarConnection.hasUpcomingMarks ? " ring-1 ring-amber-400/90" : ""}`}
+                data-room-calendar-trigger=""
+                onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  setCalendarOpen(true);
+                }}
+                type="button"
+              >
+                <RiCalendarLine aria-hidden="true" className="size-4 shrink-0" />
+                {locale === "zh" ? "日历" : "Calendar"}
+                {calendarConnection.hasUpcomingMarks && (
+                  <span className="rounded-md bg-amber-300 px-1.5 py-0.5 text-[10px] leading-none text-amber-950" data-calendar-busy="" id={calendarNoticeId}>
+                    {locale === "zh" ? "有事" : "Busy"}
+                  </span>
+                )}
+              </button>
+              <RoomCalendar
+                calendarReady={calendarConnection.ready}
+                locale={locale}
+                onOpenChange={setCalendarOpen}
+                open={calendarOpen}
+                transport={calendarConnection.session}
+              />
+            </>
+          )}
           canvasHasContent={canvasHasContent}
           canvasProvider={canvasProvider}
           chatMessages={chatMessages}

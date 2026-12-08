@@ -5,6 +5,17 @@ import {
   CHAT_IMAGE_UPLOADS_PER_MINUTE, CHAT_IMAGE_UPLOAD_TIMEOUT_MS,
 } from "../shared/chat-image-limits";
 import {
+  calendarToday,
+  isCalendarDate,
+  isCalendarMonth,
+  isCalendarPeriod,
+  isCalendarSeat,
+  isCalendarStyle,
+  ROOM_CALENDAR_ROOM_ID,
+  type CalendarSeat,
+  type CalendarServerMessage,
+} from "../shared/room-calendar-protocol";
+import {
   ACTIVE_SIGNALING_TIMEOUT_MS,
   ROOM_DISCONNECTED_LEASE_MS,
   SIGNALING_HEARTBEAT_CAPABILITY,
@@ -12,6 +23,14 @@ import {
   SIGNALING_HEARTBEAT_RESPONSE,
   type SignalingHeartbeatProtocol,
 } from "../shared/signaling-protocol";
+import {
+  cleanupCalendarDays,
+  hasUpcomingCalendarMarks,
+  readCalendarConfiguration,
+  readCalendarMonth,
+  saveCalendarConfiguration,
+  writeCalendarDay,
+} from "./room-calendar";
 
 type SignalPayload = {
   candidate?: {
@@ -36,6 +55,7 @@ type SocketAttachment = {
   lastSeenAt?: number;
   slotId?: string;
   peerSessionId?: string;
+  calendarMonth?: string;
 };
 
 type SlotState = {
@@ -46,6 +66,7 @@ type SlotState = {
   disconnectedAt: number | null;
   leaseExpiresAt: number | null;
   lastSeenAt?: number;
+  calendarSeat?: CalendarSeat;
 };
 
 type RoomState = {
@@ -69,6 +90,13 @@ type ParsedMessage = {
   capabilities?: unknown;
   epoch?: unknown;
   peerSessionId?: unknown;
+  requestId?: unknown;
+  month?: unknown;
+  preferredSeat?: unknown;
+  date?: unknown;
+  busy?: unknown;
+  period?: unknown;
+  style?: unknown;
 };
 
 const MAX_PEERS = 2;
@@ -134,7 +162,8 @@ function validSlot(value: unknown): value is SlotState {
     && (typeof value.connectionId === "string" || value.connectionId === null)
     && (typeof value.disconnectedAt === "number" || value.disconnectedAt === null)
     && (typeof value.leaseExpiresAt === "number" || value.leaseExpiresAt === null)
-    && (value.lastSeenAt === undefined || typeof value.lastSeenAt === "number");
+    && (value.lastSeenAt === undefined || typeof value.lastSeenAt === "number")
+    && (value.calendarSeat === undefined || isCalendarSeat(value.calendarSeat));
 }
 
 function normalizeState(value: unknown): RoomState {
@@ -349,6 +378,13 @@ export class Room extends DurableObject<Env> {
         return;
       }
 
+      if (typeof parsed.type === "string" && parsed.type.startsWith("calendar-")) {
+        const requestId = asString(parsed.requestId, 64);
+        if (!requestId) return;
+        await this.handleCalendarMessage(socket, attachment, parsed, requestId);
+        return;
+      }
+
       if (attachment.phase === "pending") {
         // Older clients send a JSON ping immediately after opening the socket.
         if (parsed.type === "ping") {
@@ -397,6 +433,117 @@ export class Room extends DurableObject<Env> {
         await this.forwardSignal(socket, parsed, current.slot, current.state);
       }
     });
+  }
+
+  private async handleCalendarMessage(
+    socket: WebSocket,
+    attachment: SocketAttachment,
+    message: ParsedMessage,
+    requestId: string,
+  ): Promise<void> {
+    const error = (code: Extract<CalendarServerMessage, { type: "calendar-error" }>["code"]) => {
+      this.send(socket, { type: "calendar-error", requestId, code } satisfies CalendarServerMessage);
+    };
+    const acknowledge = () => this.send(socket, { type: "calendar-ack", requestId } satisfies CalendarServerMessage);
+
+    try {
+      const current = this.ctx.id.name === ROOM_CALENDAR_ROOM_ID && attachment.phase === "active"
+        ? await this.currentSlot(socket, attachment) : null;
+      if (!current) {
+        error("forbidden");
+        return;
+      }
+      const { slot, state } = current;
+      const today = calendarToday();
+
+      if (message.type === "calendar-subscribe") {
+        if (!isCalendarMonth(message.month) || (message.preferredSeat !== undefined && !isCalendarSeat(message.preferredSeat))) {
+          error("invalid");
+          return;
+        }
+        if (!slot.calendarSeat) {
+          const taken = state.slots.map((candidate) => candidate.calendarSeat);
+          slot.calendarSeat = message.preferredSeat && !taken.includes(message.preferredSeat)
+            ? message.preferredSeat : taken.includes("A") ? "B" : "A";
+          await this.saveState(state, true);
+        }
+        const { styles } = await readCalendarConfiguration(this.ctx.storage);
+        const days = await readCalendarMonth(this.ctx.storage, message.month, today);
+        socket.serializeAttachment({ ...attachment, calendarMonth: message.month } satisfies SocketAttachment);
+        this.send(socket, {
+          type: "calendar-month", requestId, month: message.month, today, seat: slot.calendarSeat, styles, days,
+        } satisfies CalendarServerMessage);
+        return;
+      }
+
+      if (message.type === "calendar-unsubscribe") {
+        socket.serializeAttachment({ ...attachment, calendarMonth: undefined } satisfies SocketAttachment);
+        acknowledge();
+        return;
+      }
+
+      const seat = slot.calendarSeat;
+      if (!attachment.calendarMonth || !seat) {
+        error("not-subscribed");
+        return;
+      }
+
+      if (message.type === "calendar-set-busy") {
+        const { date, busy, period } = message;
+        if (!isCalendarDate(date) || date < today || date.slice(0, 7) !== attachment.calendarMonth || typeof busy !== "boolean"
+          || (period !== undefined && !isCalendarPeriod(period))) {
+          error("invalid");
+          return;
+        }
+        const update = await this.ctx.storage.transaction(async (storage) => {
+          const change = await writeCalendarDay(storage, seat, date, busy, today, period);
+          if (!change) return null;
+          if (change.nextCleanupAt !== undefined) {
+            await this.scheduleAlarm(state, storage, change.nextCleanupAt);
+          }
+          const hasUpcomingMarks = change.day.seats.length > 0 || await hasUpcomingCalendarMarks(storage, today);
+          return { day: change.day, hasUpcomingMarks };
+        });
+        if (update) {
+          this.broadcastCalendarChange(state, { type: "calendar-change", today, day: update.day });
+          this.broadcastToActive(state, {
+            type: "calendar-presence", hasUpcomingMarks: update.hasUpcomingMarks,
+          } satisfies CalendarServerMessage);
+        }
+        acknowledge();
+        return;
+      }
+
+      if (message.type === "calendar-set-style" && isCalendarStyle(message.style)) {
+        const { style } = message;
+        const configuration = await readCalendarConfiguration(this.ctx.storage);
+        const currentStyle = configuration.styles[seat];
+        const sameStyle = currentStyle === style
+          || (typeof currentStyle !== "string" && typeof style !== "string" && currentStyle.png === style.png);
+        if (!sameStyle) {
+          const styles = { ...configuration.styles, [seat]: style };
+          await saveCalendarConfiguration(this.ctx.storage, { ...configuration, styles });
+          this.broadcastCalendarChange(state, { type: "calendar-change", today, styles });
+        }
+        acknowledge();
+        return;
+      }
+
+      error("invalid");
+    } catch (cause) {
+      console.error("Room calendar operation failed", cause);
+      error("unavailable");
+    }
+  }
+
+  private broadcastCalendarChange(state: RoomState, message: Extract<CalendarServerMessage, { type: "calendar-change" }>): void {
+    const month = message.day?.date.slice(0, 7);
+    for (const slot of state.slots) {
+      const socket = this.socketForSlot(slot);
+      if (!socket) continue;
+      const subscribedMonth = attachmentFor(socket)?.calendarMonth;
+      if (subscribedMonth && (!month || subscribedMonth === month)) this.send(socket, message);
+    }
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
@@ -469,7 +616,23 @@ export class Room extends DurableObject<Env> {
           });
         }
       }
-      await this.scheduleAlarm(state);
+      if (this.ctx.id.name === ROOM_CALENDAR_ROOM_ID) {
+        const calendar = await this.ctx.storage.transaction(async (storage) => {
+          const cleanup = await cleanupCalendarDays(storage, now);
+          await this.scheduleAlarm(state, storage, cleanup.nextCleanupAt);
+          if (!cleanup.today || !state.slots.some((slot) => slot.connectionId !== null)) return null;
+          const hasUpcomingMarks = await hasUpcomingCalendarMarks(storage, cleanup.today);
+          return { today: cleanup.today, hasUpcomingMarks };
+        });
+        if (calendar) {
+          this.broadcastCalendarChange(state, { type: "calendar-change", today: calendar.today });
+          this.broadcastToActive(state, {
+            type: "calendar-presence", hasUpcomingMarks: calendar.hasUpcomingMarks,
+          } satisfies CalendarServerMessage);
+        }
+      } else {
+        await this.scheduleAlarm(state);
+      }
     });
   }
 
@@ -588,6 +751,15 @@ export class Room extends DurableObject<Env> {
       }
     }
 
+    const calendarAvailable = this.ctx.id.name === ROOM_CALENDAR_ROOM_ID;
+    let calendarHasUpcomingMarks: boolean | undefined;
+    if (calendarAvailable) {
+      try {
+        calendarHasUpcomingMarks = await hasUpcomingCalendarMarks(this.ctx.storage, calendarToday());
+      } catch (cause) {
+        console.error("Room calendar presence could not be loaded", cause);
+      }
+    }
     this.send(socket, {
       type: "welcome",
       peerId: slot.slotId,
@@ -599,6 +771,8 @@ export class Room extends DurableObject<Env> {
       isInitiator: state.offererSlotId === slot.slotId,
       peerCount: activeSlots.length,
       resumed,
+      ...(calendarAvailable ? { calendarAvailable: true } : {}),
+      ...(calendarHasUpcomingMarks === undefined ? {} : { calendarHasUpcomingMarks }),
       ...(heartbeatProtocol === "auto-response-v3" ? { heartbeatProtocol } : {}),
     });
 
@@ -836,7 +1010,11 @@ export class Room extends DurableObject<Env> {
     return Number.isFinite(fallback) && fallback > 0 ? fallback : null;
   }
 
-  private async scheduleAlarm(state?: RoomState): Promise<void> {
+  private async scheduleAlarm(
+    state?: RoomState,
+    storage: DurableObjectStorage | DurableObjectTransaction = this.ctx.storage,
+    calendarCleanupAt?: number | null,
+  ): Promise<void> {
     const now = Date.now();
     let next = Number.POSITIVE_INFINITY;
     for (const socket of this.ctx.getWebSockets()) {
@@ -854,16 +1032,21 @@ export class Room extends DurableObject<Env> {
       }
     }
 
-    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (this.ctx.id.name === ROOM_CALENDAR_ROOM_ID) {
+      const cleanupAt = calendarCleanupAt === undefined ? (await readCalendarConfiguration(storage)).nextCleanupAt : calendarCleanupAt;
+      if (cleanupAt !== null) next = Math.min(next, cleanupAt);
+    }
+
+    const currentAlarm = await storage.getAlarm();
     if (!state && currentAlarm !== null) next = Math.min(next, currentAlarm);
     if (!Number.isFinite(next)) {
-      if (currentAlarm !== null) await this.ctx.storage.deleteAlarm();
+      if (currentAlarm !== null) await storage.deleteAlarm();
       return;
     }
     const scheduledAt = Math.max(now + 50, next);
     if (currentAlarm === scheduledAt) return;
     if (!state && currentAlarm !== null && currentAlarm < scheduledAt) return;
-    await this.ctx.storage.setAlarm(scheduledAt);
+    await storage.setAlarm(scheduledAt);
   }
 
   private broadcastToActive(state: RoomState, payload: object, except?: WebSocket): void {

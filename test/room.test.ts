@@ -1,6 +1,14 @@
 import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  addCalendarDays,
+  calendarToday,
+  DEFAULT_CALENDAR_STYLES,
+  ROOM_CALENDAR_ROOM_ID,
+  type CalendarClientMessage,
+  type CalendarSeat,
+} from "../src/shared/room-calendar-protocol";
 import {
   SIGNALING_HEARTBEAT_CAPABILITY,
   SIGNALING_HEARTBEAT_REQUEST,
@@ -69,10 +77,10 @@ class MessageInbox {
 
 const sockets = new Set<WebSocket>();
 
-async function openRoomSocket(roomId: string) {
+async function openRoomSocket(roomId: string, pathRoomId = roomId) {
   const id = env.ROOMS.idFromName(roomId);
   const stub = env.ROOMS.get(id);
-  const response = await stub.fetch("https://room.test/api/rooms/1234/ws", {
+  const response = await stub.fetch(`https://room.test/api/rooms/${pathRoomId}/ws`, {
     headers: { Upgrade: "websocket" },
   });
   const socket = response.webSocket;
@@ -118,6 +126,237 @@ afterEach(() => {
     }
   }
   sockets.clear();
+});
+
+type RoomSocket = Awaited<ReturnType<typeof openRoomSocket>>;
+type CalendarRequest = CalendarClientMessage extends infer Message
+  ? Message extends { requestId: string } ? Omit<Message, "requestId"> : never
+  : never;
+
+const MARKER_PNG = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAZElEQVR4nO3PMQ0AIADAMNThCstYABEcDcmO/d3Yc52fGxrQgAY0oAENaEADGtCABjSgAQ1oQAMa0IAGNKABDWhAAxrQgAY0oAENaEADGtCABjSgAQ1oQAMa0IAGNKABDWjAaxdtNDFp3v6s4AAAAABJRU5ErkJggg==";
+const TOO_WIDE_MARKER_PNG = "iVBORw0KGgoAAAANSUhEUgAAADEAAAAwCAYAAAC4wJK5AAAAVklEQVR4nO3PQRHAIADAMNThapaxADJWuDz6b8aa37698fcABEQsiEoQlSAqQVSCqARRCaISRCWIShCVICpBVIKoBFEJohJEJYhKEJUgKkFUgqj0BOIA77Oyaf++rIMAAAAASUVORK5CYII=";
+
+function requestCalendar(client: RoomSocket, message: CalendarRequest, responseType: string) {
+  const requestId = crypto.randomUUID();
+  const response = client.inbox.next((candidate) => typeof candidate !== "string"
+    && candidate.type === responseType && candidate.requestId === requestId);
+  client.socket.send(JSON.stringify({ ...message, requestId }));
+  return response;
+}
+
+function subscribeCalendar(client: RoomSocket, date: string, preferredSeat?: CalendarSeat) {
+  return requestCalendar(client, { type: "calendar-subscribe", month: date.slice(0, 7), preferredSeat }, "calendar-month");
+}
+
+async function leaveRoom(client: RoomSocket) {
+  const left = client.inbox.nextType("left");
+  client.socket.send(JSON.stringify({ type: "leave" }));
+  await left;
+}
+
+describe("1024 room calendar protocol", () => {
+  beforeEach(async () => {
+    await runInDurableObject(env.ROOMS.getByName(ROOM_CALENDAR_ROOM_ID), async (_instance, state) => {
+      for (const socket of state.getWebSockets()) socket.close(1000, "Calendar test reset");
+      await state.storage.deleteAll();
+    });
+  });
+
+  it("requires an admitted 1024 seat even if another Durable Object receives a 1024 URL", async () => {
+    const today = calendarToday();
+    const subscription = { type: "calendar-subscribe", month: today.slice(0, 7) } as const;
+    const wrongRoom = await openRoomSocket("1023", ROOM_CALENDAR_ROOM_ID);
+    expect((await hello(wrongRoom.socket, wrongRoom.inbox)).calendarAvailable).toBeUndefined();
+    expect(await requestCalendar(wrongRoom, subscription, "calendar-error")).toMatchObject({ code: "forbidden" });
+
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    expect(await requestCalendar(first, subscription, "calendar-error")).toMatchObject({ code: "forbidden" });
+    expect(await hello(first.socket, first.inbox)).toMatchObject({ calendarAvailable: true, peerCount: 1 });
+    expect(await subscribeCalendar(first, today)).toMatchObject({ seat: "A", days: [] });
+    const second = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    expect(await hello(second.socket, second.inbox)).toMatchObject({ calendarAvailable: true, peerCount: 2 });
+    expect(await subscribeCalendar(second, today, "A")).toMatchObject({ seat: "B", days: [] });
+
+    const third = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    const rejected = third.inbox.nextType("error");
+    third.socket.send(JSON.stringify({ type: "hello", mode: "new" }));
+    expect(await rejected).toMatchObject({ code: "room-full" });
+  });
+
+  it("keeps both marks on a shared day and only pushes changes to current subscribers", async () => {
+    const today = calendarToday();
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(first.socket, first.inbox);
+    await subscribeCalendar(first, today);
+    const second = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(second.socket, second.inbox);
+    await subscribeCalendar(second, today);
+
+    const mark = { type: "calendar-set-busy", date: today, busy: true } as const;
+    await Promise.all([
+      requestCalendar(first, mark, "calendar-ack"),
+      requestCalendar(second, mark, "calendar-ack"),
+    ]);
+    for (const client of [first, second]) {
+      const updates = await Promise.all([client.inbox.nextType("calendar-change"), client.inbox.nextType("calendar-change")]);
+      expect(updates[1]).toMatchObject({
+        day: { date: today, seats: ["A", "B"], periods: { am: ["A", "B"], pm: ["A", "B"] } },
+      });
+    }
+
+    await requestCalendar(first, mark, "calendar-ack");
+    const afterRepeat = await subscribeCalendar(second, today);
+    expect(afterRepeat).toMatchObject({ days: [{ date: today, seats: ["A", "B"] }] });
+    await requestCalendar(first, { ...mark, busy: false }, "calendar-ack");
+    // The next frame is the cancellation, so the repeated write produced no spurious update.
+    expect(await second.inbox.nextType("calendar-change")).toMatchObject({ day: { date: today, seats: ["B"] } });
+
+    await requestCalendar(second, { type: "calendar-unsubscribe" }, "calendar-ack");
+    await requestCalendar(first, { type: "calendar-set-style", style: "star" }, "calendar-ack");
+    expect(await subscribeCalendar(second, today)).toMatchObject({
+      styles: { A: "star", B: DEFAULT_CALENDAR_STYLES.B },
+      days: [{ date: today, seats: ["B"] }],
+    });
+    await requestCalendar(first, { type: "calendar-set-style", style: "moon" }, "calendar-ack");
+    expect(await second.inbox.nextType("calendar-change")).toMatchObject({ styles: { A: "moon" } });
+  });
+
+  it("edits each half-day independently, including dates saved as legacy whole-day marks", async () => {
+    const today = calendarToday();
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await runInDurableObject(first.stub, (_instance, state) => state.storage.put(`room-calendar:v1:day:${today}`, { A: true, B: false }));
+    await hello(first.socket, first.inbox);
+    expect(await subscribeCalendar(first, today)).toMatchObject({
+      days: [{ date: today, seats: ["A"], periods: { am: ["A"], pm: ["A"] } }],
+    });
+    const second = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(second.socket, second.inbox);
+    await subscribeCalendar(second, today);
+    await Promise.all([
+      requestCalendar(first, { type: "calendar-set-busy", date: today, period: "am", busy: false }, "calendar-ack"),
+      requestCalendar(second, { type: "calendar-set-busy", date: today, period: "am", busy: true }, "calendar-ack"),
+    ]);
+    expect(await subscribeCalendar(first, today)).toMatchObject({
+      days: [{ date: today, seats: ["A", "B"], periods: { am: ["B"], pm: ["A"] } }],
+    });
+  });
+
+  it("announces whether the room has any upcoming marks to occupants with the calendar closed", async () => {
+    const today = calendarToday();
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    // Past marks still in the retention window should not turn on the room indicator.
+    await runInDurableObject(first.stub, (_instance, state) => state.storage.put(
+      `room-calendar:v1:day:${addCalendarDays(today, -1)}`, { A: true, B: false },
+    ));
+    expect(await hello(first.socket, first.inbox)).toMatchObject({ calendarHasUpcomingMarks: false });
+    await subscribeCalendar(first, today);
+    const observer = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    expect(await hello(observer.socket, observer.inbox)).toMatchObject({ calendarHasUpcomingMarks: false });
+
+    const mark = { type: "calendar-set-busy", date: today, period: "pm" } as const;
+    await requestCalendar(first, { ...mark, busy: true }, "calendar-ack");
+    expect(await observer.inbox.nextType("calendar-presence")).toMatchObject({ hasUpcomingMarks: true });
+    await leaveRoom(observer);
+    const lateObserver = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    expect(await hello(lateObserver.socket, lateObserver.inbox)).toMatchObject({ calendarHasUpcomingMarks: true });
+    await requestCalendar(first, { ...mark, busy: false }, "calendar-ack");
+    expect(await lateObserver.inbox.nextType("calendar-presence")).toMatchObject({ hasUpcomingMarks: false });
+  });
+
+  it("rejects non-PNG and oversized markers and restores a valid uploaded marker after reconnecting", async () => {
+    const today = calendarToday();
+    const client = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    const welcome = await hello(client.socket, client.inbox);
+    await subscribeCalendar(client, today);
+    for (const png of ["Y29ycnVwdA==", TOO_WIDE_MARKER_PNG]) {
+      expect(await requestCalendar(client, { type: "calendar-set-style", style: { kind: "image", png } }, "calendar-error"))
+        .toMatchObject({ code: "invalid" });
+    }
+    expect(await subscribeCalendar(client, today)).toMatchObject({ styles: DEFAULT_CALENDAR_STYLES });
+
+    const image = { kind: "image", png: MARKER_PNG } as const;
+    await requestCalendar(client, { type: "calendar-set-style", style: image }, "calendar-ack");
+    expect(await client.inbox.nextType("calendar-change")).toMatchObject({ styles: { A: image, B: DEFAULT_CALENDAR_STYLES.B } });
+    const resumed = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(resumed.socket, resumed.inbox, "resume-signaling", String(welcome.resumeToken));
+    expect(await subscribeCalendar(resumed, today)).toMatchObject({ styles: { A: image, B: DEFAULT_CALENDAR_STYLES.B } });
+  });
+
+  it("keeps marks after both leave and preserves edit assignments when a seat resumes", async () => {
+    const today = calendarToday();
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    const firstWelcome = await hello(first.socket, first.inbox);
+    expect(await subscribeCalendar(first, today, "B")).toMatchObject({ seat: "B" });
+    await requestCalendar(first, { type: "calendar-set-busy", date: today, busy: true }, "calendar-ack");
+
+    const resumed = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    expect(await hello(resumed.socket, resumed.inbox, "resume-signaling", String(firstWelcome.resumeToken)))
+      .toMatchObject({ slotId: firstWelcome.slotId, resumed: true });
+    expect(await subscribeCalendar(resumed, today, "A")).toMatchObject({ seat: "B", days: [{ date: today, seats: ["B"] }] });
+    const second = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(second.socket, second.inbox);
+    expect(await subscribeCalendar(second, today, "B")).toMatchObject({ seat: "A" });
+    await leaveRoom(resumed);
+    await leaveRoom(second);
+    expect((await inspectRoom(second.stub)).room).toBeUndefined();
+
+    const later = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(later.socket, later.inbox);
+    expect(await subscribeCalendar(later, today, "B")).toMatchObject({ seat: "B", days: [{ date: today, seats: ["B"] }] });
+    await requestCalendar(later, { type: "calendar-set-busy", date: today, busy: false }, "calendar-ack");
+    expect(await subscribeCalendar(later, today, "B")).toMatchObject({ days: [] });
+  });
+
+  it("includes the last 30 Shanghai dates as read-only and clears older rows alongside a signaling lease", async () => {
+    expect(calendarToday(Date.parse("2026-12-08T15:59:59Z"))).toBe("2026-12-08");
+    expect(calendarToday(Date.parse("2026-12-08T16:00:00Z"))).toBe("2026-12-09");
+    const today = calendarToday();
+    const cutoff = addCalendarDays(today, -30);
+    const expired = addCalendarDays(cutoff, -1);
+    const first = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    await hello(first.socket, first.inbox);
+    const second = await openRoomSocket(ROOM_CALENDAR_ROOM_ID);
+    const secondWelcome = await hello(second.socket, second.inbox);
+    const disconnected = first.inbox.nextType("peer-disconnected");
+    second.socket.close(1000, "Network interruption");
+    await disconnected;
+
+    const expiredKey = `room-calendar:v1:day:${expired}`;
+    const cutoffKey = `room-calendar:v1:day:${cutoff}`;
+    await runInDurableObject(first.stub, async (_instance, state) => {
+      await state.storage.put({ [cutoffKey]: { A: true, B: false }, [expiredKey]: { A: true, B: false } });
+    });
+    expect(await subscribeCalendar(first, expired)).toMatchObject({
+      days: expired.slice(0, 7) === cutoff.slice(0, 7) ? [{ date: cutoff, seats: ["A"] }] : [],
+    });
+    expect(await subscribeCalendar(first, cutoff)).toMatchObject({ days: [{ date: cutoff, seats: ["A"] }] });
+    expect(await requestCalendar(first, { type: "calendar-set-busy", date: cutoff, busy: false }, "calendar-error"))
+      .toMatchObject({ code: "invalid" });
+
+    await runInDurableObject(first.stub, async (_instance, state) => {
+      const room = await state.storage.get<{ slots: Array<{ leaseExpiresAt: number | null; slotId: string }> }>("room-state-v2");
+      const slot = room?.slots.find((candidate) => candidate.slotId === secondWelcome.slotId);
+      if (!slot) throw new Error("Expected a disconnected signaling seat.");
+      slot.leaseExpiresAt = Date.now() - 1;
+      await state.storage.put({
+        "room-state-v2": room,
+        "room-calendar:v1:meta": { styles: DEFAULT_CALENDAR_STYLES, nextCleanupAt: Date.now() - 1 },
+      });
+      await state.storage.setAlarm(Date.now() + 5_000);
+    });
+
+    const peerLeft = first.inbox.nextType("peer-left");
+    expect(await runDurableObjectAlarm(first.stub)).toBe(true);
+    expect(await peerLeft).toMatchObject({ slotId: secondWelcome.slotId, reason: "lease-expired" });
+    const result = await runInDurableObject(first.stub, async (_instance, state) => ({
+      expired: await state.storage.get(expiredKey),
+      cutoff: await state.storage.get(cutoffKey),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(result.expired).toBeUndefined();
+    expect(result.cutoff).toEqual({ A: true, B: false });
+    expect(result.alarm).toBeGreaterThan(Date.now());
+  });
 });
 
 describe("Durable Object room protocol", () => {

@@ -62,6 +62,7 @@ import {
   type RichChatMessage,
 } from "../../shared/chat-protocol";
 export type { ChatReplySupport, ChatImageSupport, InteractiveMessage, RichChatMessage } from "../../shared/chat-protocol";
+import { ROOM_CALENDAR_ROOM_ID, type CalendarClientMessage, type CalendarServerMessage } from "../../shared/room-calendar-protocol";
 import {
   ROOM_DISCONNECTED_LEASE_MS,
   SIGNALING_HEARTBEAT_CAPABILITY,
@@ -138,6 +139,8 @@ function dataSize(data: unknown): number {
 
 type ServerMessage =
   | {
+      calendarAvailable?: true;
+      calendarHasUpcomingMarks?: boolean;
       epoch?: number;
       isInitiator: boolean;
       offererSlotId?: string;
@@ -165,7 +168,8 @@ type ServerMessage =
   | SignalMessage
   | { code?: "room-full" | "room-reserved" | "resume-invalid"; message: string; retryAfterMs?: number; type: "error" }
   | { type: "left" }
-  | { type: "pong" };
+  | { type: "pong" }
+  | CalendarServerMessage;
 
 type TurnResponse = { error?: string; iceServers?: RTCIceServer[] };
 type CloudflareIceResponse = TurnResponse & { latency: number };
@@ -609,6 +613,9 @@ export class NativeWebRTCSession {
   private chatFileSupportState: ChatFileSupport = "unknown";
   private chatFileSupportTimer: number | undefined;
   private imageUploadAuthorizationListeners = new Set<() => void>();
+  private readonly calendarListeners = new Set<(message: CalendarServerMessage) => void>();
+  private calendarAvailableState = false;
+  private calendarHasUpcomingMarksState = false;
   private closed = false;
   private suspended = false;
   private leaving = false;
@@ -836,6 +843,16 @@ export class NativeWebRTCSession {
   sendCollaboration(data: ArrayBuffer): boolean { return this.sendOnChannel("collaboration", data); }
   sendControlMessage(message: { type: string; [key: string]: unknown }): boolean {
     return this.sendOnChannel("control", JSON.stringify(message));
+  }
+  get calendarAvailable(): boolean { return this.calendarAvailableState; }
+  get calendarHasUpcomingMarks(): boolean { return this.calendarHasUpcomingMarksState; }
+  sendCalendar(message: CalendarClientMessage): boolean {
+    return this.calendarAvailable && this.signalingState === "connected" && this.seatState === "confirmed"
+      && this.sendSocket(message);
+  }
+  subscribeCalendar(listener: (message: CalendarServerMessage) => void): () => void {
+    this.calendarListeners.add(listener);
+    return () => { this.calendarListeners.delete(listener); };
   }
   attachFileTransferManager(manager: FileTransferManager | null): void { this.fileTransferManager = manager; }
   get dataChannel(): RTCDataChannel | null { return this.channels.interactive; }
@@ -1161,6 +1178,8 @@ export class NativeWebRTCSession {
       const hadRemoteParticipant = this.remoteParticipantJoined;
       const p2pHealthy = this.isP2PHealthy();
       this.hasAdmittedSeat = true;
+      this.calendarAvailableState = this.roomId === ROOM_CALENDAR_ROOM_ID && message.calendarAvailable === true;
+      this.calendarHasUpcomingMarksState = this.calendarAvailable && message.calendarHasUpcomingMarks === true;
       this.clearSeatLeaseTimer();
       this.heartbeatProtocol = message.heartbeatProtocol === "auto-response-v3" ? "auto-response-v3" : "legacy-json";
       this.startHeartbeat(this.socketGeneration, this.heartbeatProtocol);
@@ -1209,6 +1228,14 @@ export class NativeWebRTCSession {
         return;
       }
       this.coordinateNegotiation();
+      return;
+    }
+    if (message.type === "calendar-month" || message.type === "calendar-change" || message.type === "calendar-presence"
+      || message.type === "calendar-ack" || message.type === "calendar-error") {
+      if (this.calendarAvailable && this.seatState === "confirmed") {
+        if (message.type === "calendar-presence") this.calendarHasUpcomingMarksState = message.hasUpcomingMarks;
+        for (const listener of this.calendarListeners) listener(message);
+      }
       return;
     }
     if (message.type === "pong") {
