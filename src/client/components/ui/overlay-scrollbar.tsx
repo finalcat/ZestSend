@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ComponentPropsWithoutRef } from "react";
+import { useEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { OverlayScrollbars, type PartialOptions } from "overlayscrollbars";
 
 import { cn } from "@/lib/utils";
@@ -43,6 +43,12 @@ type OverlayScrollbarProps = ComponentPropsWithoutRef<"div"> & {
    * bottom" natively. Applied to both host and viewport because either can
    * be the real scrolling element (OverlayScrollbars mode vs the
    * Apple/Safari native-scrollbar fallback).
+   *
+   * On the native fallback the reversed element must be the scroller itself:
+   * WebKit never propagates the block-start (upward) overflow of a
+   * `column-reverse` descendant into an ancestor scroll container, so a host
+   * scroller wrapping a fixed-height reversed viewport reports no scrollable
+   * overflow at all and the list cannot be scrolled on iOS/macOS Safari.
    */
   reverse?: boolean;
   syncKey?: string | number | boolean | null;
@@ -59,6 +65,8 @@ export function OverlayScrollbar({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<ReturnType<typeof OverlayScrollbars> | null>(null);
+  const [native] = useState(shouldUseNativeScrollbars);
+  const nativeReverse = native && reverse;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -91,10 +99,18 @@ export function OverlayScrollbar({
     <div
       {...props}
       ref={hostRef}
-      className={cn("overflow-y-auto", reverse && "flex flex-col-reverse", className)}
-      data-overlayscrollbars-initialize=""
+      className={cn(nativeReverse ? "overflow-hidden" : "overflow-y-auto", reverse && "flex flex-col-reverse", className)}
+      {...(native ? {} : { "data-overlayscrollbars-initialize": "" })}
     >
-      <div className={cn("h-full min-h-full", reverse && "flex shrink-0 flex-col-reverse")} ref={viewportRef}>
+      <div
+        className={cn(
+          nativeReverse
+            ? "flex h-full min-h-0 flex-1 flex-col-reverse overflow-y-auto"
+            : cn("h-full min-h-full", reverse && "flex shrink-0 flex-col-reverse"),
+        )}
+        data-scroll-viewport=""
+        ref={viewportRef}
+      >
         {children}
       </div>
     </div>

@@ -1084,7 +1084,7 @@ function ChatWorkspace({
       const list = messageListRef.current;
       const element = Array.from(list?.querySelectorAll<HTMLElement>("[data-chat-entry-id]") ?? [])
         .find((entry) => entry.dataset.chatEntryId === replyTarget.id);
-      const viewport = list?.closest<HTMLElement>("[data-overlayscrollbars-viewport]") ?? list?.closest<HTMLElement>("[data-workspace-scroll]");
+      const viewport = list?.closest<HTMLElement>("[data-overlayscrollbars-viewport]") ?? list?.closest<HTMLElement>("[data-scroll-viewport]") ?? list?.closest<HTMLElement>("[data-workspace-scroll]");
       if (!element || !viewport) return;
       const bounds = element.getBoundingClientRect();
       const visibleBounds = viewport.getBoundingClientRect();
